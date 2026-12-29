@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, hash, json, mbstring
+          tools: composer
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Lint every PHP file
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            php -l "$file"
+          done < <(find . -type f -name '*.php' -not -path './vendor/*' -print0)
+
+      - name: Install dev dependencies (PHPUnit)
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Run PHPUnit test suite
+        run: composer test
+
+      - name: Run standalone zero-dependency test runner
+        run: composer test:standalone
+
+      - name: Build and verify WISECP release zip archive
+        run: |
+          set -euo pipefail
+          VERSION="$(php -r 'require "coremio/modules/Payment/Paymos/src/Constants.php"; echo \Paymos\Wisecp\Constants::PLUGIN_VERSION;')"
+          CONFIG_VERSION="$(php -r '$c = require "coremio/modules/Payment/Paymos/config.php"; echo $c["meta"]["version"] ?? "";')"
+          if [[ "$VERSION" != "$CONFIG_VERSION" ]]; then
+            echo "Version mismatch: Constants=${VERSION} vs config.php=${CONFIG_VERSION}" >&2
+            exit 1
+          fi
+          ZIP_PATH="dist/Paymos-WISECP-${VERSION}.zip"
+          php scripts/build-zip.php --output="$ZIP_PATH"
+          unzip -t "$ZIP_PATH"
+          php -r '
+            require "scripts/build-zip.php";
+            $zipPath = $argv[1] ?? "";
+            $entries = \Paymos\Wisecp\Build\listZipEntries($zipPath);
+            if (!in_array("coremio/modules/Payment/Paymos/Paymos.php", $entries, true)) {
+              fwrite(STDERR, "Missing coremio/modules/Payment/Paymos/Paymos.php in release archive\n");
+              exit(1);
+            }
+            if (!in_array("coremio/modules/Payment/Paymos/config.php", $entries, true)) {
+              fwrite(STDERR, "Missing coremio/modules/Payment/Paymos/config.php in release archive\n");
+              exit(1);
+            }
+            foreach ($entries as $entry) {
+              if (preg_match("#^(tests|vendor|\.github|scripts|dist)/|^(composer\.json|phpunit\.xml\.dist|\.gitignore)$#", $entry)) {
+                fwrite(STDERR, "Non-runtime file found in release zip: {$entry}\n");
+                exit(1);
+              }
+            }
+            echo "Verified WISECP release archive cleanly: {$zipPath} (" . count($entries) . " entries)\n";
+          ' -- "$ZIP_PATH"
