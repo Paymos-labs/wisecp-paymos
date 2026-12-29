@@ -3,6 +3,10 @@
 /**
  * Paymos Payments for WISECP v5 — Native PaymentGatewayModule Adapter.
  *
+ * Built exclusively on paymos/php-sdk with One-Click Connect Paymos,
+ * AES-256-GCM encrypted credential storage, crash-safe checkout,
+ * reverse-verified webhooks, background reconciliation, and async-safe refunds.
+ *
  * @package Paymos\Wisecp
  * @link    https://paymos.io/docs/overview
  * @license https://opensource.org/licenses/MIT MIT License
@@ -12,40 +16,35 @@
 
 declare(strict_types=1);
 
-use Paymos\Wisecp\Client;
-use Paymos\Wisecp\Constants;
-use Paymos\Wisecp\FileStateStore;
-use Paymos\Wisecp\PaymosException;
-use Paymos\Wisecp\Redactor;
-use Paymos\Wisecp\StateStoreInterface;
-use Paymos\Wisecp\WebhookProcessor;
-use Paymos\Wisecp\WebhookVerifier;
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Autoloader.php';
+\Paymos\Wisecp\Internal\Autoloader::register();
 
-// Zero-dependency PSR-4 autoloader for Paymos\Wisecp\ when installed directly in WISECP.
-spl_autoload_register(static function (string $class): void {
-    $prefix = 'Paymos\\Wisecp\\';
-    if (!str_starts_with($class, $prefix)) {
-        return;
-    }
-    $relative = substr($class, strlen($prefix));
-    $path = __DIR__ . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, $relative) . '.php';
-    if (is_file($path)) {
-        require_once $path;
-    }
-});
+use Paymos\Client;
+use Paymos\Http\TransportInterface;
+use Paymos\Plugin\AmountGuard;
+use Paymos\Webhook\WebhookEvent;
+use Paymos\Wisecp\Internal\CallbackProcessor;
+use Paymos\Wisecp\Internal\CheckoutService;
+use Paymos\Wisecp\Internal\Config;
+use Paymos\Wisecp\Internal\ConnectHandler;
+use Paymos\Wisecp\Internal\CredentialStore;
+use Paymos\Wisecp\Internal\DbDriverInterface;
+use Paymos\Wisecp\Internal\PdoDbDriver;
+use Paymos\Wisecp\Internal\PdoEventStore;
+use Paymos\Wisecp\Internal\Reconciler;
+use Paymos\Wisecp\Internal\RefundAdapter;
+use Paymos\Wisecp\Internal\RefundIntentStore;
+use Paymos\Wisecp\Internal\SnapshotStore;
+use Paymos\Wisecp\Internal\Translation;
 
 /**
  * Native WISECP v5 Paymos Payment Gateway Module.
- *
- * Implements:
- * - config_fields(): admin form definition with write-only secret fields
- * - payment_area(): signed POST /v1/invoices + strict payment_url validation + order snapshot persistence
- * - callback_process(): fail-closed HMAC webhook verification, reverse-verification GET /v1/invoices/{id},
- *   cross-environment isolation, atomic flock() deduplication, monotonic WISECP settlement, explicit http_response_code()
- * - refund(): server-calculated POST /v1/refunds (mode: full | overpayment)
  */
 class Paymos extends PaymentGatewayModule
 {
+    public const CALLBACK_PATH = '/payment/Paymos/callback_process';
+    private const MAX_WEBHOOK_BODY_BYTES = 1048576;
+
     public $name = 'Paymos';
     public $config = [];
     public $lang = [];
@@ -53,21 +52,46 @@ class Paymos extends PaymentGatewayModule
     public $clientInfo = [];
     public $links = [];
 
-    private ?Client $clientOverride = null;
-    private ?StateStoreInterface $stateStore = null;
+    private ?DbDriverInterface $dbDriver = null;
+    private ?TransportInterface $transport = null;
 
-    /** @var callable(): int */
-    private $clock;
+    /** @var callable|null */
+    private $keyProvider = null;
 
-    /** @var callable(string, string, array<string, string>, string): array{status:int, body:string, headers?:array<string, string>}|null */
-    private $transportOverride = null;
+    /** @var callable|null */
+    private $previousKeysProvider = null;
 
-    /**
-     * @param callable(): int|null $clock
-     */
+    /** @var callable|null */
+    private $clock = null;
+
+    /** @var callable|null */
+    private $logger = null;
+
+    /** @var callable|null */
+    private $adminAuthorizer = null;
+
+    /** @var callable|null */
+    private $csrfVerifier = null;
+
+    /** @var callable|null */
+    private $billingInvoiceLoader = null;
+
+    /** @var callable|null */
+    private $paymentApplier = null;
+
+    /** @var callable|null */
+    private $refundNativeHandler = null;
+
+    private ?string $sourceUrlOverride = null;
+    private ?string $connectBaseUrlOverride = null;
+    private ?string $localeOverride = null;
+
+    /** @var list<array{platform_ref: string, note: string, context: array<string, mixed>}> */
+    private array $recordedNotes = [];
+
     public function __construct(
-        ?Client $client = null,
-        ?StateStoreInterface $stateStore = null,
+        ?DbDriverInterface $dbDriver = null,
+        ?TransportInterface $transport = null,
         ?callable $clock = null
     ) {
         if (method_exists(get_parent_class($this) ?: '', '__construct')) {
@@ -80,12 +104,12 @@ class Paymos extends PaymentGatewayModule
             $this->config = is_array($loadedConfig) ? $loadedConfig : [];
         }
         if (!is_array($this->lang) || $this->lang === []) {
-            $this->lang = $this->loadLanguage('en');
+            $this->lang = $this->loadLanguage();
         }
 
-        $this->clientOverride = $client;
-        $this->stateStore = $stateStore;
-        $this->clock = $clock ?? static fn(): int => time();
+        $this->dbDriver = $dbDriver;
+        $this->transport = $transport;
+        $this->clock = $clock;
     }
 
     /**
@@ -94,80 +118,149 @@ class Paymos extends PaymentGatewayModule
     public function setConfig(array $config): void
     {
         $this->config = $config;
-        $this->clientOverride = null;
+    }
+
+    public function setDbDriver(DbDriverInterface $dbDriver): self
+    {
+        $this->dbDriver = $dbDriver;
+
+        return $this;
+    }
+
+    public function setTransport(TransportInterface $transport): self
+    {
+        $this->transport = $transport;
+
+        return $this;
+    }
+
+    public function setKeyProvider(callable $keyProvider): self
+    {
+        $this->keyProvider = $keyProvider;
+
+        return $this;
+    }
+
+    public function setPreviousKeysProvider(callable $previousKeysProvider): self
+    {
+        $this->previousKeysProvider = $previousKeysProvider;
+
+        return $this;
+    }
+
+    public function setConnectBaseUrlOverride(?string $connectBaseUrl): self
+    {
+        $this->connectBaseUrlOverride = $connectBaseUrl;
+
+        return $this;
+    }
+
+    public function setSourceUrlOverride(?string $sourceUrl): self
+    {
+        $this->sourceUrlOverride = $sourceUrl;
+
+        return $this;
+    }
+
+    public function setClock(callable $clock): self
+    {
+        $this->clock = $clock;
+
+        return $this;
+    }
+
+    public function setLogger(callable $logger): self
+    {
+        $this->logger = $logger;
+
+        return $this;
+    }
+
+    public function setAdminAuthorizer(callable $authorizer): self
+    {
+        $this->adminAuthorizer = $authorizer;
+
+        return $this;
+    }
+
+    public function setCsrfVerifier(callable $verifier): self
+    {
+        $this->csrfVerifier = $verifier;
+
+        return $this;
+    }
+
+    public function setBillingInvoiceLoader(callable $loader): self
+    {
+        $this->billingInvoiceLoader = $loader;
+
+        return $this;
+    }
+
+    public function setPaymentApplier(callable $applier): self
+    {
+        $this->paymentApplier = $applier;
+
+        return $this;
+    }
+
+    public function setRefundNativeHandler(callable $handler): self
+    {
+        $this->refundNativeHandler = $handler;
+
+        return $this;
+    }
+
+    public function setLocaleOverride(?string $locale): self
+    {
+        $this->localeOverride = $locale;
+        $this->lang = $this->loadLanguage($locale);
+
+        return $this;
     }
 
     /**
-     * @param callable(string, string, array<string, string>, string): array{status:int, body:string, headers?:array<string, string>}|null $transport
+     * @return list<array{platform_ref: string, note: string, context: array<string, mixed>}>
      */
-    public function setTransport(?callable $transport): void
+    public function getRecordedNotes(): array
     {
-        $this->transportOverride = $transport;
-        $this->clientOverride = null;
+        return $this->recordedNotes;
     }
 
-    public function setStateStore(StateStoreInterface $stateStore): void
+    public function getCredentialStore(): CredentialStore
     {
-        $this->stateStore = $stateStore;
+        return $this->makeCredentialStore();
     }
 
-    public function defaultStateFilePath(): string
+    public function getSnapshotStore(): SnapshotStore
     {
-        $settings = $this->settings();
-        $scopeKey = substr(
-            hash('sha256', __DIR__ . '|' . (string) ($settings['project_id'] ?? '') . '|' . php_uname('n')),
-            0,
-            24
-        );
-
-        $localDir = __DIR__ . DIRECTORY_SEPARATOR . 'storage';
-        if ((is_dir($localDir) && !is_link($localDir) && is_writable($localDir)) || (!file_exists($localDir) && !is_link($localDir) && is_writable(__DIR__))) {
-            return $localDir . DIRECTORY_SEPARATOR . 'state-' . $scopeKey . '.json';
-        }
-
-        return sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'paymos-wisecp-' . $scopeKey . DIRECTORY_SEPARATOR . 'state.json';
+        return $this->makeSnapshotStore();
     }
 
-    public function getStateStore(): StateStoreInterface
+    public function getRefundIntentStore(): RefundIntentStore
     {
-        if ($this->stateStore === null) {
-            $this->stateStore = new FileStateStore($this->defaultStateFilePath());
-        }
-
-        return $this->stateStore;
+        return $this->makeRefundIntentStore();
     }
 
     /**
      * @return array<string, mixed>
      */
-    public function loadLanguage(string $locale = 'en'): array
+    public function loadLanguage(?string $locale = null): array
     {
-        $safeLocale = strtolower(trim($locale)) === 'tr' ? 'tr' : 'en';
-        $file = __DIR__ . DIRECTORY_SEPARATOR . 'lang' . DIRECTORY_SEPARATOR . $safeLocale . '.php';
-        if (is_file($file)) {
-            $loaded = require $file;
-            if (is_array($loaded)) {
-                return $loaded;
-            }
-        }
-
-        return [];
+        return Translation::rawCatalog(Translation::resolveLocale($locale ?? $this->localeOverride));
     }
 
-    /**
-     * @return 'live'|'sandbox'
-     */
-    public function getActiveEnvironment(): string
+    public function getActiveMode(): string
     {
         $settings = $this->settings();
-        $env = strtolower(trim((string) ($settings['environment'] ?? 'sandbox')));
+        $mode = strtolower(trim((string) ($settings['mode'] ?? Config::ENV_SANDBOX)));
 
-        return $env === 'live' ? 'live' : 'sandbox';
+        return $mode === Config::ENV_LIVE ? Config::ENV_LIVE : Config::ENV_SANDBOX;
     }
 
     public function isSandbox(): bool
     {
-        return $this->getActiveEnvironment() === 'sandbox';
+        return $this->getActiveMode() === Config::ENV_SANDBOX;
     }
 
     public function get_webhook_url(): string
@@ -176,263 +269,96 @@ class Paymos extends PaymentGatewayModule
             return trim($this->links['callback']);
         }
 
-        return '/payment/Paymos/callback';
+        return self::CALLBACK_PATH;
     }
 
     /**
-     * Return WISECP admin configuration field definitions with strict write-only secrets.
-     *
-     * Raw secrets are NEVER returned in 'value'.
+     * Connect-only WISECP admin configuration fields.
+     * ZERO manual API Key, API Secret, Project ID, or Webhook Secret fields.
      *
      * @return array<string, array<string, mixed>>
      */
     public function config_fields(): array
     {
-        $settings = $this->settings();
-        $lang = $this->lang;
-        $isConfigured = static fn(string $key): bool => isset($settings[$key]) && is_string($settings[$key]) && trim($settings[$key]) !== '';
-
-        $secretPlaceholder = static fn(string $key): string => $isConfigured($key)
-            ? (string) ($lang['secret-configured-placeholder'] ?? 'Stored securely (leave blank to keep unchanged)')
-            : (string) ($lang['secret-empty-placeholder'] ?? 'Not configured');
+        $locale = $this->resolveLocale();
+        $connected = false;
+        try {
+            $connected = $this->makeCredentialStore()->loadCredentials() !== [];
+        } catch (\Throwable $e) {
+            $connected = false;
+        }
 
         return [
-            'environment' => [
+            'paymos_connect' => [
+                'type'        => 'html',
+                'label'       => Translation::text('config_connection_label', $locale),
+                'connected'   => $connected,
+                'webhook_url' => $this->get_webhook_url(),
+                'content'     => $this->renderConnectHtml($connected, $locale),
+            ],
+            'mode' => [
                 'type'        => 'select',
-                'label'       => (string) ($lang['environment'] ?? 'Environment'),
-                'description' => (string) ($lang['environment-desc'] ?? ''),
+                'label'       => Translation::text('config_mode_label', $locale),
+                'description' => Translation::text('config_mode_description', $locale),
                 'options'     => [
-                    'sandbox' => (string) ($lang['environment-sandbox'] ?? 'Sandbox (Test)'),
-                    'live'    => (string) ($lang['environment-live'] ?? 'Live (Production)'),
+                    Config::ENV_SANDBOX => Translation::text('config_mode_sandbox', $locale),
+                    Config::ENV_LIVE    => Translation::text('config_mode_live', $locale),
                 ],
-                'value'       => $this->getActiveEnvironment(),
-            ],
-            'project_id' => [
-                'type'        => 'text',
-                'label'       => (string) ($lang['project-id'] ?? 'Project ID'),
-                'description' => (string) ($lang['project-id-desc'] ?? ''),
-                'value'       => (string) ($settings['project_id'] ?? ''),
-            ],
-            'live_api_key' => [
-                'type'        => 'text',
-                'write_only'  => true,
-                'label'       => (string) ($lang['live-api-key'] ?? 'Live Payment API Key'),
-                'description' => (string) ($lang['live-api-key-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $isConfigured('live_api_key')
-                    ? Redactor::maskKey((string) $settings['live_api_key']) . ' (' . $secretPlaceholder('live_api_key') . ')'
-                    : $secretPlaceholder('live_api_key'),
-                'configured'  => $isConfigured('live_api_key'),
-            ],
-            'live_api_secret' => [
-                'type'        => 'password',
-                'write_only'  => true,
-                'label'       => (string) ($lang['live-api-secret'] ?? 'Live API Secret'),
-                'description' => (string) ($lang['live-api-secret-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $secretPlaceholder('live_api_secret'),
-                'configured'  => $isConfigured('live_api_secret'),
-            ],
-            'live_webhook_secret' => [
-                'type'        => 'password',
-                'write_only'  => true,
-                'label'       => (string) ($lang['live-webhook-secret'] ?? 'Live Webhook Secret'),
-                'description' => (string) ($lang['live-webhook-secret-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $secretPlaceholder('live_webhook_secret'),
-                'configured'  => $isConfigured('live_webhook_secret'),
-            ],
-            'live_prev_webhook_secret' => [
-                'type'        => 'password',
-                'write_only'  => true,
-                'label'       => (string) ($lang['live-prev-webhook-secret'] ?? 'Previous Live Webhook Secret'),
-                'description' => (string) ($lang['live-prev-webhook-secret-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $secretPlaceholder('live_prev_webhook_secret'),
-                'configured'  => $isConfigured('live_prev_webhook_secret'),
-            ],
-            'test_api_key' => [
-                'type'        => 'text',
-                'write_only'  => true,
-                'label'       => (string) ($lang['test-api-key'] ?? 'Sandbox Payment API Key'),
-                'description' => (string) ($lang['test-api-key-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $isConfigured('test_api_key')
-                    ? Redactor::maskKey((string) $settings['test_api_key']) . ' (' . $secretPlaceholder('test_api_key') . ')'
-                    : $secretPlaceholder('test_api_key'),
-                'configured'  => $isConfigured('test_api_key'),
-            ],
-            'test_api_secret' => [
-                'type'        => 'password',
-                'write_only'  => true,
-                'label'       => (string) ($lang['test-api-secret'] ?? 'Sandbox API Secret'),
-                'description' => (string) ($lang['test-api-secret-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $secretPlaceholder('test_api_secret'),
-                'configured'  => $isConfigured('test_api_secret'),
-            ],
-            'test_webhook_secret' => [
-                'type'        => 'password',
-                'write_only'  => true,
-                'label'       => (string) ($lang['test-webhook-secret'] ?? 'Sandbox Webhook Secret'),
-                'description' => (string) ($lang['test-webhook-secret-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $secretPlaceholder('test_webhook_secret'),
-                'configured'  => $isConfigured('test_webhook_secret'),
-            ],
-            'test_prev_webhook_secret' => [
-                'type'        => 'password',
-                'write_only'  => true,
-                'label'       => (string) ($lang['test-prev-webhook-secret'] ?? 'Previous Sandbox Webhook Secret'),
-                'description' => (string) ($lang['test-prev-webhook-secret-desc'] ?? ''),
-                'value'       => '',
-                'placeholder' => $secretPlaceholder('test_prev_webhook_secret'),
-                'configured'  => $isConfigured('test_prev_webhook_secret'),
-            ],
-            'customer_fee_percent' => [
-                'type'        => 'number',
-                'label'       => (string) ($lang['customer-fee-percent'] ?? 'Customer Fee Share (%)'),
-                'description' => (string) ($lang['customer-fee-percent-desc'] ?? ''),
-                'min'         => 0,
-                'max'         => 100,
-                'value'       => (int) ($settings['customer_fee_percent'] ?? 0),
-            ],
-            'webhook_tolerance' => [
-                'type'        => 'number',
-                'label'       => (string) ($lang['webhook-tolerance'] ?? 'Webhook Replay Tolerance (seconds)'),
-                'description' => (string) ($lang['webhook-tolerance-desc'] ?? ''),
-                'min'         => Constants::MIN_WEBHOOK_TOLERANCE_SECONDS,
-                'max'         => Constants::MAX_WEBHOOK_TOLERANCE_SECONDS,
-                'value'       => (int) ($settings['webhook_tolerance'] ?? Constants::DEFAULT_WEBHOOK_TOLERANCE_SECONDS),
-            ],
-            'webhook_url' => [
-                'type'        => 'readonly',
-                'label'       => (string) ($lang['webhook-url'] ?? 'Webhook Callback URL'),
-                'description' => (string) ($lang['webhook-url-desc'] ?? ''),
-                'value'       => $this->get_webhook_url(),
+                'value'       => $this->getActiveMode(),
             ],
         ];
     }
 
     /**
-     * Build a configured Paymos API Client for the active WISECP environment.
-     *
-     * @throws InvalidArgumentException
-     */
-    public function getClient(): Client
-    {
-        if ($this->clientOverride !== null) {
-            return $this->clientOverride;
-        }
-
-        $settings = $this->settings();
-        $isSandbox = $this->isSandbox();
-        $apiKey = trim((string) ($isSandbox ? ($settings['test_api_key'] ?? '') : ($settings['live_api_key'] ?? '')));
-        $apiSecret = trim((string) ($isSandbox ? ($settings['test_api_secret'] ?? '') : ($settings['live_api_secret'] ?? '')));
-        $projectId = trim((string) ($settings['project_id'] ?? ''));
-
-        if ($apiKey !== '' || $apiSecret !== '') {
-            $meta = Redactor::validateCredentialPair($apiKey, $apiSecret);
-            $expectedEnv = $isSandbox ? 'sandbox' : 'live';
-            if ($meta['environment'] !== $expectedEnv) {
-                throw new InvalidArgumentException("Configured credentials do not match active {$expectedEnv} environment.");
-            }
-            if ($meta['role'] !== 'payment') {
-                throw new InvalidArgumentException('WISECP Paymos gateway requires a Payment API key (pk_*).');
-            }
-        }
-
-        return new Client(
-            $apiKey,
-            $apiSecret,
-            $projectId,
-            Constants::API_BASE_URL,
-            Constants::DEFAULT_TIMEOUT_SECONDS,
-            $this->transportOverride,
-            $this->clock
-        );
-    }
-
-    /**
-     * Create a Paymos Hosted Checkout invoice and render the verified redirect HTML for WISECP.
+     * Create or safely reuse/replace a Paymos Hosted Checkout invoice and render redirect HTML.
      *
      * @param array<string, mixed> $params
      */
     public function payment_area(array $params = []): string
     {
+        $locale = $this->resolveLocale();
         $source = array_merge(is_array($this->checkout) ? $this->checkout : [], $params);
-        $settings = $this->settings();
 
         try {
-            $client = $this->getClient();
+            $config = $this->loadActiveConfig();
             $orderId = $this->extractOrderId($source);
-            $externalOrderId = isset($source['external_order_id']) && is_string($source['external_order_id']) && trim($source['external_order_id']) !== ''
-                ? trim($source['external_order_id'])
-                : 'wisecp-' . $orderId;
-
             $currency = $this->resolveCurrencyCode($source['currency'] ?? ($source['cid'] ?? ''));
-            $formattedAmount = Client::formatAmountForCurrency($source['amount'] ?? null, $currency);
-
-            $projectId = trim((string) ($settings['project_id'] ?? $client->getProjectId()));
-            $payload = [
-                'project_id'        => $projectId,
-                'amount'            => $formattedAmount,
-                'currency'          => $currency,
-                'external_order_id' => $externalOrderId,
-            ];
-
-            $feePercent = (int) ($settings['customer_fee_percent'] ?? 0);
-            if ($feePercent > 0 && $feePercent <= 100) {
-                $payload['customer_fee_percent'] = $feePercent;
+            $amount = AmountGuard::normalizeDecimal($source['amount'] ?? null);
+            if ($amount === null || $amount === '0' || $amount[0] === '-') {
+                throw new \InvalidArgumentException('WISECP invoice amount must be a positive decimal.');
             }
 
-            $clientId = $this->extractClientId($source);
-            if ($clientId !== null) {
-                $payload['client_id'] = $clientId;
+            $items = [];
+            if (isset($source['products']) && is_iterable($source['products'])) {
+                $items = $source['products'];
+            } elseif (isset($source['items']) && is_iterable($source['items'])) {
+                $items = $source['items'];
             }
 
-            if (isset($source['network']) && is_string($source['network']) && trim($source['network']) !== '') {
-                $payload['network'] = strtoupper(trim($source['network']));
-            }
+            $checkout = new CheckoutService(
+                $config,
+                $this->makeSnapshotStore(),
+                $this->makeClientFactory(),
+                $this->resolveClock(),
+                $this->resolveLogger()
+            );
 
-            if (isset($source['products']) && is_array($source['products']) && $source['products'] !== []) {
-                $payload['products'] = $source['products'];
-            }
-
-            $invoice = $client->createInvoice($payload);
-            $invoiceId = (string) ($invoice['invoice_id'] ?? '');
-            $paymentUrl = Client::validatePaymentUrl((string) ($invoice['payment_url'] ?? ''), $invoiceId);
-
-            // Persist authoritative checkout attempt snapshot for webhook reverse-verification & cross-env checks
-            $isTest = isset($invoice['is_test']) && is_bool($invoice['is_test'])
-                ? $invoice['is_test']
-                : $this->isSandbox();
-
-            if ($isTest !== $this->isSandbox()) {
-                throw PaymosException::fromMessage(
-                    502,
-                    'environment_mismatch',
-                    'Paymos API returned an invoice whose is_test environment does not match gateway configuration.'
-                );
-            }
-
-            $this->getStateStore()->saveOrderAttempt($externalOrderId, [
-                'order_id'          => $orderId,
-                'external_order_id' => $externalOrderId,
-                'invoice_id'        => $invoiceId,
-                'is_test'           => $isTest,
-                'project_id'        => (string) ($invoice['project_id'] ?? $projectId),
-                'amount'            => $formattedAmount,
-                'currency'          => $currency,
-                'status'            => (string) ($invoice['status'] ?? 'awaiting_client'),
-                'manual_review'     => false,
-                'notes'             => [],
-                'updated_at'        => ($this->clock)(),
+            $result = $checkout->createCheckout([
+                'platform_ref'  => $orderId,
+                'amount'        => $amount,
+                'invoice_total' => $source['invoice_total'] ?? null,
+                'currency'      => $currency,
+                'client_id'     => $this->extractClientId($source),
+                'items'         => $items,
+                'locale'        => $locale,
             ]);
 
-            return $this->renderRedirectHtml($paymentUrl);
-        } catch (PaymosException | InvalidArgumentException $e) {
-            $safeNotice = (string) ($this->lang['error-checkout-unavailable'] ?? 'Unable to initialize Paymos checkout right now.');
+            $paymentUrl = $this->assertSafePaymentUrl($result['payment_url']);
+
+            return $this->renderRedirectHtml($paymentUrl, $locale);
+        } catch (\Throwable $e) {
+            ($this->resolveLogger())('warning', 'Paymos checkout failed: ' . Config::redactSecrets($e->getMessage()), []);
+            $safeNotice = CheckoutService::safeFailureMessage($e, $locale);
 
             return '<div class="paymos-payment-error" role="alert">'
                 . htmlspecialchars($safeNotice, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
@@ -441,199 +367,435 @@ class Paymos extends PaymentGatewayModule
     }
 
     /**
-     * Process an incoming Paymos webhook callback for WISECP.
-     *
-     * Always sets the HTTP status code via http_response_code($result['status']).
+     * Process an incoming signed Paymos webhook on /payment/Paymos/callback_process.
      *
      * @param array{
-     *   method?:string,
-     *   headers?:array<int|string, mixed>,
-     *   raw_body?:string,
-     *   emit_http?:bool
+     *   method?: string,
+     *   headers?: array<int|string, mixed>,
+     *   raw_body?: string,
+     *   emit_http?: bool,
+     *   now?: int
      * }|null $requestOverride
      * @return array{
-     *   status:int,
-     *   headers:array<string, string>,
-     *   body:string,
-     *   action:string,
-     *   event_id:?string,
-     *   event_type:?string,
-     *   manual_review:bool,
-     *   reason:?string
+     *   status: int,
+     *   headers: array<string, string>,
+     *   body: string,
+     *   data: array<string, mixed>,
+     *   duplicate: bool
      * }
      */
     public function callback_process(?array $requestOverride = null): array
     {
-        $method = $requestOverride['method'] ?? (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
-        $headers = $requestOverride['headers'] ?? WebhookVerifier::collectRequestHeaders();
-        $rawBody = array_key_exists('raw_body', $requestOverride ?? [])
-            ? (string) $requestOverride['raw_body']
-            : WebhookVerifier::readPhpInputBounded(Constants::MAX_WEBHOOK_BODY_BYTES);
+        $method = strtoupper(trim((string) ($requestOverride['method'] ?? ($_SERVER['REQUEST_METHOD'] ?? 'GET'))));
         $emitHttp = $requestOverride !== null
             ? (bool) ($requestOverride['emit_http'] ?? false)
             : true;
 
-        $settings = $this->settings();
-        $isSandbox = $this->isSandbox();
-        $primarySecret = trim((string) ($isSandbox ? ($settings['test_webhook_secret'] ?? '') : ($settings['live_webhook_secret'] ?? '')));
-        $previousSecret = trim((string) ($isSandbox ? ($settings['test_prev_webhook_secret'] ?? '') : ($settings['live_prev_webhook_secret'] ?? '')));
-        $tolerance = (int) ($settings['webhook_tolerance'] ?? Constants::DEFAULT_WEBHOOK_TOLERANCE_SECONDS);
-        $projectId = trim((string) ($settings['project_id'] ?? ''));
+        if ($method !== 'POST') {
+            return $this->emitWebhookResponse(
+                405,
+                ['error' => 'method_not_allowed'],
+                false,
+                $emitHttp,
+                ['Allow' => 'POST']
+            );
+        }
+
+        if ($requestOverride !== null && array_key_exists('raw_body', $requestOverride)) {
+            $rawBody = (string) $requestOverride['raw_body'];
+            if (strlen($rawBody) > self::MAX_WEBHOOK_BODY_BYTES) {
+                return $this->emitWebhookResponse(413, ['error' => 'payload_too_large'], false, $emitHttp);
+            }
+        } else {
+            $rawBody = self::readPhpInputBounded(self::MAX_WEBHOOK_BODY_BYTES);
+            if ($rawBody === null) {
+                return $this->emitWebhookResponse(413, ['error' => 'payload_too_large'], false, $emitHttp);
+            }
+        }
+
+        $headers = $requestOverride['headers'] ?? self::collectRequestHeaders();
+        $signatureHeader = self::extractHeader($headers, 'X-Webhook-Signature');
 
         try {
-            $client = $this->getClient();
-        } catch (InvalidArgumentException) {
-            // Even when API credentials are missing/misconfigured, still enforce HTTP/signature gates fail-closed
-            $client = new Client('', '', '', Constants::API_BASE_URL, Constants::DEFAULT_TIMEOUT_SECONDS, $this->transportOverride, $this->clock);
+            $config = $this->loadWebhookConfig();
+        } catch (\Throwable $e) {
+            return $this->emitWebhookResponse(500, ['error' => 'configuration_error'], false, $emitHttp);
         }
 
-        $processor = new WebhookProcessor(
-            $client,
-            $this->getStateStore(),
-            $primarySecret !== '' ? $primarySecret : null,
-            $previousSecret !== '' ? $previousSecret : null,
-            $tolerance,
-            $isSandbox,
-            $projectId,
-            $this->clock
+        $now = isset($requestOverride['now']) && is_int($requestOverride['now'])
+            ? $requestOverride['now']
+            : ($this->resolveClock())();
+
+        $processor = $this->makeCallbackProcessor($config);
+        $result = $processor->handle(
+            $rawBody,
+            $signatureHeader,
+            $this->makeBillingInvoiceLoader(),
+            $this->makePaymentApplier(),
+            $this->makeNoteRecorder(),
+            $now
         );
 
-        $result = $processor->process($method, $headers, $rawBody, [
-            'onInvoiceSettled' => function (array $event, array $authoritative, array $order): void {
-                $orderId = $order['order_id'] ?? $order['external_order_id'];
-                if (class_exists('Transactions', false) && method_exists('Transactions', 'successful')) {
-                    Transactions::successful($orderId, [
-                        'invoice_id'        => (string) ($authoritative['invoice_id'] ?? $order['invoice_id']),
-                        'external_order_id' => (string) $order['external_order_id'],
-                        'status'            => (string) $authoritative['status'],
-                        'amount'            => (string) $order['amount'],
-                        'currency'          => (string) $order['currency'],
-                        'is_test'           => (bool) $authoritative['is_test'],
-                        'event_id'          => (string) $event['event_id'],
-                    ]);
-                }
-            },
-            'onInvoiceFailed' => function (array $event, array $authoritative, array $order): void {
-                $orderId = $order['order_id'] ?? $order['external_order_id'];
-                if (class_exists('Transactions', false) && method_exists('Transactions', 'failed')) {
-                    Transactions::failed($orderId, [
-                        'invoice_id' => (string) ($authoritative['invoice_id'] ?? $order['invoice_id']),
-                        'status'     => (string) $authoritative['status'],
-                        'event_id'   => (string) $event['event_id'],
-                    ]);
-                }
-            },
-            'onPaidLate' => function (array $event, ?array $order, string $note): void {
-                $orderId = $order !== null ? ($order['order_id'] ?? $order['external_order_id']) : (string) ($event['data']['invoice_id'] ?? 'unknown');
-                if (class_exists('Transactions', false) && method_exists('Transactions', 'addNote')) {
-                    Transactions::addNote($orderId, $note);
-                }
-            },
-            'onManualReview' => function (array $event, ?array $order, string $note): void {
-                $orderId = $order !== null ? ($order['order_id'] ?? $order['external_order_id']) : (string) ($event['data']['invoice_id'] ?? $event['event_id']);
-                if (class_exists('Transactions', false) && method_exists('Transactions', 'addNote')) {
-                    Transactions::addNote($orderId, $note);
-                }
-            },
-            'onRefundEvent' => function (array $event, ?array $order): void {
-                $orderId = $order !== null ? ($order['order_id'] ?? $order['external_order_id']) : (string) ($event['data']['invoice_id'] ?? $event['event_id']);
-                $note = sprintf(
-                    'Paymos refund webhook %s (%s): status=%s',
-                    (string) ($event['data']['withdrawal_id'] ?? 'unknown'),
-                    (string) $event['event_type'],
-                    (string) ($event['data']['status'] ?? 'unknown')
-                );
-                if (class_exists('Transactions', false) && method_exists('Transactions', 'addNote')) {
-                    Transactions::addNote($orderId, Redactor::sanitizeForDisplay($note));
-                }
-            },
-        ]);
-
-        http_response_code($result['status']);
-
-        if ($emitHttp) {
-            if (!headers_sent()) {
-                foreach ($result['headers'] as $name => $value) {
-                    header($name . ': ' . $value, true);
-                }
-            }
-            echo $result['body'];
-        }
-
-        return $result;
+        return $this->emitWebhookResponse(
+            $result['status'],
+            $result['body'],
+            $result['duplicate'],
+            $emitHttp
+        );
     }
 
     /**
-     * Initiate a server-calculated Paymos refund via POST /v1/refunds (mode: full | overpayment).
+     * Alias for callback_process() for WISECP installations routed to /payment/Paymos/callback.
+     *
+     * @param array<string, mixed>|null $requestOverride
+     * @return array<string, mixed>
+     */
+    public function callback(?array $requestOverride = null): array
+    {
+        return $this->callback_process($requestOverride);
+    }
+
+    /**
+     * Async-safe WISECP native refund entrypoint.
+     * Never reports successful or debits WISECP locally while Paymos refund is pending/processing/unknown.
      *
      * @param array<string, mixed> $params
      * @return array<string, mixed>
      */
     public function refund(array $params = []): array
     {
-        $extraParams = [];
-        foreach (Constants::REFUND_FORBIDDEN_FIELDS as $forbidden) {
-            if (array_key_exists($forbidden, $params)) {
-                $extraParams[$forbidden] = $params[$forbidden];
-            }
+        $locale = $this->resolveLocale();
+        $authError = $this->enforceAdminAuth($params, 'refunds', false);
+        if ($authError !== null) {
+            return [
+                'status'    => 'error',
+                'completed' => false,
+                'reason'    => 'refund_admin_access_denied',
+                'message'   => Translation::text('settings_access_denied', $locale),
+            ];
         }
-
-        $invoiceId = isset($params['invoice_id']) && is_string($params['invoice_id']) ? trim($params['invoice_id']) : '';
-        $order = null;
-        if ($invoiceId === '' && isset($params['external_order_id']) && is_string($params['external_order_id'])) {
-            $order = $this->getStateStore()->findOrderAttempt(trim($params['external_order_id']));
-            if ($order !== null && isset($order['invoice_id'])) {
-                $invoiceId = (string) $order['invoice_id'];
-            }
-        } elseif ($invoiceId !== '') {
-            $order = $this->getStateStore()->findOrderAttemptByInvoiceId($invoiceId);
-        }
-
-        $mode = isset($params['mode']) && is_string($params['mode']) ? strtolower(trim($params['mode'])) : 'full';
-        $refundOrderId = isset($params['refund_external_order_id']) && is_string($params['refund_external_order_id']) && trim($params['refund_external_order_id']) !== ''
-            ? trim($params['refund_external_order_id'])
-            : (isset($params['external_order_id']) && is_string($params['external_order_id']) && trim($params['external_order_id']) !== ''
-                ? trim($params['external_order_id'])
-                : 'wisecp-refund-' . $invoiceId . '-' . $mode);
 
         try {
-            $client = $this->getClient();
-            $response = $client->createRefund($invoiceId, $mode, $refundOrderId, $extraParams);
+            $config = $this->loadWebhookConfig();
+            $adapter = $this->makeRefundAdapter($config, static function (): void {
+            });
 
-            if ($order !== null && isset($order['external_order_id'])) {
-                $note = sprintf(
-                    'Paymos %s refund initiated (withdrawal_id=%s, status=%s).',
-                    $mode,
-                    (string) ($response['withdrawal_id'] ?? 'unknown'),
-                    (string) ($response['status'] ?? 'created')
-                );
-                $updated = $order;
-                $notes = isset($order['notes']) && is_array($order['notes']) ? $order['notes'] : [];
-                if (!in_array($note, $notes, true)) {
-                    $notes[] = $note;
-                }
-                $updated['notes'] = $notes;
-                $updated['updated_at'] = ($this->clock)();
-                $this->getStateStore()->saveOrderAttempt((string) $order['external_order_id'], $updated);
+            return $adapter->nativeRefund($params, $locale);
+        } catch (\Throwable $e) {
+            $reason = Config::redactSecrets($e->getMessage());
+            $message = Translation::text('refund_failed', $locale);
+            if ($reason === 'refund_reconnect_required') {
+                $message .= ' ' . Translation::text('refund_reconnect_hint', $locale);
             }
 
             return [
-                'status'        => 'successful',
-                'withdrawal_id' => $response['withdrawal_id'] ?? null,
-                'invoice_id'    => $response['invoice_id'] ?? $invoiceId,
-                'mode'          => $response['mode'] ?? $mode,
-                'amount'        => $response['amount'] ?? null,
-                'currency'      => $response['currency'] ?? null,
-                'network'       => $response['network'] ?? null,
-                'refund_status' => $response['status'] ?? null,
-                'data'          => $response,
-            ];
-        } catch (PaymosException | InvalidArgumentException $e) {
-            return [
-                'status'  => 'error',
-                'message' => Redactor::sanitizeForDisplay($e->getMessage()),
+                'status'    => 'error',
+                'completed' => false,
+                'reason'    => $reason,
+                'message'   => $message,
             ];
         }
+    }
+
+    /**
+     * Protected admin action: start One-Click Connect Paymos device flow.
+     *
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function connectStart(array $request = []): array
+    {
+        $authError = $this->enforceAdminAuth($request, 'connect', true);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        $locale = $this->resolveLocale();
+        try {
+            $handler = new ConnectHandler(
+                $this->makeCredentialStore(),
+                $this->transport,
+                static function (): void {
+                },
+                $this->connectBaseUrlOverride ?? ConnectHandler::CONNECT_BASE_URL
+            );
+            $sourceUrl = $this->resolveSourceUrl($request);
+            $returnUrl = isset($request['return_url']) && is_string($request['return_url']) ? trim($request['return_url']) : '';
+            $data = $handler->start($sourceUrl, $returnUrl);
+
+            return ['status' => 200, 'body' => $data];
+        } catch (\InvalidArgumentException $e) {
+            return ['status' => 400, 'body' => ['error' => Translation::text('connect_https_required', $locale)]];
+        } catch (\Throwable $e) {
+            return ['status' => 400, 'body' => ['error' => Translation::text('connect_failed', $locale)]];
+        }
+    }
+
+    /**
+     * Protected admin action: poll One-Click Connect Paymos device authorization.
+     *
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function connectPoll(array $request = []): array
+    {
+        $authError = $this->enforceAdminAuth($request, 'connect', true);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        $locale = $this->resolveLocale();
+        try {
+            $handler = new ConnectHandler(
+                $this->makeCredentialStore(),
+                $this->transport,
+                static function (): void {
+                },
+                $this->connectBaseUrlOverride ?? ConnectHandler::CONNECT_BASE_URL
+            );
+            $sourceUrl = $this->resolveSourceUrl($request);
+            $data = $handler->poll($sourceUrl);
+
+            return ['status' => 200, 'body' => $data];
+        } catch (\InvalidArgumentException $e) {
+            return ['status' => 400, 'body' => ['error' => Translation::text('connect_https_required', $locale)]];
+        } catch (\Throwable $e) {
+            return ['status' => 400, 'body' => ['error' => Config::redactSecrets($e->getMessage())]];
+        }
+    }
+
+    /**
+     * Protected admin action: disconnect Paymos and purge encrypted credentials.
+     *
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function connectDisconnect(array $request = []): array
+    {
+        $authError = $this->enforceAdminAuth($request, 'connect', true);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        try {
+            $this->makeCredentialStore()->clearCredentials();
+
+            return ['status' => 200, 'body' => ['status' => 'disconnected']];
+        } catch (\Throwable $e) {
+            return ['status' => 500, 'body' => ['error' => Translation::text('connect_failed', $this->resolveLocale())]];
+        }
+    }
+
+    /**
+     * Protected admin read-only view model for the Paymos refunds panel on a WISECP invoice.
+     *
+     * @param int|string           $invoiceId
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function refundPanel(int|string $invoiceId, array $request = []): array
+    {
+        $authError = $this->enforceAdminAuth($request, 'refunds', false);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        try {
+            $config = $this->loadWebhookConfig();
+            $adapter = $this->makeRefundAdapter($config, static function (): void {
+            });
+
+            return ['status' => 200, 'body' => $adapter->panel($invoiceId, $this->resolveLocale())];
+        } catch (\Throwable $e) {
+            return [
+                'status' => 400,
+                'body' => [
+                    'message' => Translation::text('refund_failed', $this->resolveLocale()),
+                    'reason'  => Config::redactSecrets($e->getMessage()),
+                ],
+            ];
+        }
+    }
+
+    /**
+     * Protected admin action: submit a managed full or overpayment refund.
+     *
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function refundSubmit(array $request = []): array
+    {
+        $authError = $this->enforceAdminAuth($request, 'refunds', true);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        $locale = $this->resolveLocale();
+        try {
+            $config = $this->loadWebhookConfig();
+            $adapter = $this->makeRefundAdapter($config, static function (): void {
+            });
+            $payload = isset($request['input']) && is_array($request['input']) ? $request['input'] : $request;
+            unset($payload['csrf_token'], $payload['_token'], $payload['session_csrf_token'], $payload['headers'], $payload['action']);
+
+            $intent = $adapter->submit($payload);
+
+            return [
+                'status' => 200,
+                'body' => [
+                    'operation_id'     => $intent->operationId(),
+                    'withdrawal_id'    => $intent->withdrawalId(),
+                    'cash_state'       => $intent->cashState(),
+                    'projection_state' => $intent->projectionState(),
+                    'review_reason'    => $intent->toArray()['review_reason'],
+                ],
+            ];
+        } catch (\Throwable $e) {
+            $reason = Config::redactSecrets($e->getMessage());
+            $message = Translation::text('refund_failed', $locale);
+            if ($reason === 'refund_reconnect_required') {
+                $message .= ' ' . Translation::text('refund_reconnect_hint', $locale);
+            }
+
+            return [
+                'status' => 409,
+                'body' => [
+                    'message' => $message,
+                    'reason'  => $reason,
+                ],
+            ];
+        }
+    }
+
+    /**
+     * Protected admin action: reconcile status of a refund operation via fresh signed GETs.
+     *
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}
+     */
+    public function refundCheck(array $request = []): array
+    {
+        $authError = $this->enforceAdminAuth($request, 'refunds', true);
+        if ($authError !== null) {
+            return $authError;
+        }
+
+        $operationId = isset($request['operation_id']) && is_scalar($request['operation_id'])
+            ? trim((string) $request['operation_id'])
+            : '';
+        if ($operationId === '') {
+            return ['status' => 400, 'body' => ['message' => 'operation_id is required.']];
+        }
+
+        try {
+            $config = $this->loadWebhookConfig();
+            $adapter = $this->makeRefundAdapter($config, static function (): void {
+            });
+            $action = $adapter->reconcile($operationId);
+
+            return ['status' => 200, 'body' => ['ok' => true, 'action' => $action]];
+        } catch (\Throwable $e) {
+            return [
+                'status' => 409,
+                'body' => [
+                    'message' => Translation::text('refund_failed', $this->resolveLocale()),
+                    'reason'  => Config::redactSecrets($e->getMessage()),
+                ],
+            ];
+        }
+    }
+
+    /**
+     * Scheduled invoice + refund reconciliation sweep (intended for WISECP cron).
+     *
+     * @return array{invoices: int, refunds: int}
+     */
+    public function runScheduledReconciliation(bool $force = false): array
+    {
+        $config = $this->loadWebhookConfig();
+        $credentialStore = $this->makeCredentialStore();
+        $snapshots = $this->makeSnapshotStore();
+        $processor = $this->makeCallbackProcessor($config);
+
+        $reconciler = new Reconciler(
+            $config,
+            $credentialStore,
+            $snapshots,
+            $processor,
+            $this->makeClientFactory(),
+            $this->resolveClock(),
+            $this->resolveLogger()
+        );
+
+        $invoicesApplied = $reconciler->run(
+            $this->makeBillingInvoiceLoader(),
+            $this->makePaymentApplier(),
+            $this->makeNoteRecorder(),
+            $force
+        );
+
+        $refundAdapter = $this->makeRefundAdapter($config, static function (): void {
+        });
+        $refundsChecked = $refundAdapter->run(($this->resolveClock())());
+
+        return [
+            'invoices' => $invoicesApplied,
+            'refunds'  => $refundsChecked,
+        ];
+    }
+
+    /**
+     * Enforce admin authorization + CSRF verification for privileged actions.
+     *
+     * @param array<string, mixed> $request
+     * @return array{status: int, body: array<string, mixed>}|null
+     */
+    public function enforceAdminAuth(array $request, string $capability, bool $requireCsrf): ?array
+    {
+        $locale = $this->resolveLocale();
+
+        if ($this->adminAuthorizer !== null) {
+            try {
+                $allowed = ($this->adminAuthorizer)($request, $capability);
+                if ($allowed === false) {
+                    return [
+                        'status' => 403,
+                        'body'   => [
+                            'error'   => 'forbidden',
+                            'message' => Translation::text('settings_access_denied', $locale),
+                        ],
+                    ];
+                }
+            } catch (\Throwable $e) {
+                return [
+                    'status' => 403,
+                    'body'   => [
+                        'error'   => 'forbidden',
+                        'message' => Translation::text('settings_access_denied', $locale),
+                    ],
+                ];
+            }
+        } elseif (!$this->isWisecpAdminAuthenticated()) {
+            return [
+                'status' => 403,
+                'body'   => [
+                    'error'   => 'forbidden',
+                    'message' => Translation::text('settings_access_denied', $locale),
+                ],
+            ];
+        }
+
+        if ($requireCsrf && !$this->hasValidCsrfToken($request)) {
+            return [
+                'status' => 419,
+                'body'   => [
+                    'error'   => 'csrf_token_mismatch',
+                    'message' => Translation::text('settings_csrf_mismatch', $locale),
+                ],
+            ];
+        }
+
+        return null;
     }
 
     /**
@@ -646,13 +808,300 @@ class Paymos extends PaymentGatewayModule
             : [];
     }
 
+    private function loadActiveConfig(): Config
+    {
+        return Config::fromSettings(
+            ['mode' => $this->getActiveMode()],
+            $this->makeCredentialStore()->loadCredentials()
+        );
+    }
+
+    private function loadWebhookConfig(): Config
+    {
+        return Config::forWebhook(
+            ['mode' => $this->getActiveMode()],
+            $this->makeCredentialStore()->loadCredentials()
+        );
+    }
+
+    private function resolveDbDriver(): DbDriverInterface
+    {
+        if ($this->dbDriver === null) {
+            $this->dbDriver = PdoDbDriver::fromWisecp();
+        }
+
+        return $this->dbDriver;
+    }
+
+    private function makeCredentialStore(): CredentialStore
+    {
+        return new CredentialStore(
+            $this->resolveDbDriver(),
+            $this->keyProvider,
+            $this->resolveClock(),
+            $this->previousKeysProvider
+        );
+    }
+
+    private function makeSnapshotStore(): SnapshotStore
+    {
+        return new SnapshotStore(
+            $this->resolveDbDriver(),
+            $this->resolveClock()
+        );
+    }
+
+    private function makeRefundIntentStore(): RefundIntentStore
+    {
+        return new RefundIntentStore(
+            $this->resolveDbDriver(),
+            $this->makeCredentialStore(),
+            $this->resolveClock()
+        );
+    }
+
+    private function makeCallbackProcessor(Config $config): CallbackProcessor
+    {
+        $eventStore = new PdoEventStore($this->resolveDbDriver(), $this->resolveClock());
+        $refundHandler = function (WebhookEvent $event, string $environment) use ($config): void {
+            $adapter = $this->makeRefundAdapter($config, static function (): void {
+            });
+            $adapter->callback($event, $environment);
+        };
+
+        return new CallbackProcessor(
+            $config,
+            $this->makeSnapshotStore(),
+            $eventStore,
+            $this->makeClientFactory(),
+            $refundHandler,
+            $this->resolveLogger()
+        );
+    }
+
+    private function makeRefundAdapter(Config $config, ?callable $authorize = null): RefundAdapter
+    {
+        return new RefundAdapter(
+            $config,
+            $this->makeCredentialStore(),
+            $this->makeSnapshotStore(),
+            $this->makeRefundIntentStore(),
+            $this->makeClientFactory(),
+            $this->refundNativeHandler,
+            $authorize,
+            $this->resolveClock(),
+            $this->resolveLogger()
+        );
+    }
+
+    private function makeClientFactory(): callable
+    {
+        $transport = $this->transport;
+
+        return static function (string $environment, Config $config) use ($transport): Client {
+            return new Client($config->clientConfig($environment), $transport);
+        };
+    }
+
+    private function makeBillingInvoiceLoader(): callable
+    {
+        if ($this->billingInvoiceLoader !== null) {
+            return $this->billingInvoiceLoader;
+        }
+
+        return function (string $platformRef): ?array {
+            if (class_exists('\\Transactions', false) && method_exists('\\Transactions', 'find')) {
+                $found = \Transactions::find($platformRef);
+                if (!is_array($found)) {
+                    return null;
+                }
+                $status = strtolower(trim((string) ($found['status'] ?? 'pending')));
+                $txIds = [];
+                if (isset($found['transaction_ids']) && is_array($found['transaction_ids'])) {
+                    foreach ($found['transaction_ids'] as $id) {
+                        if (is_scalar($id) && trim((string) $id) !== '') {
+                            $txIds[] = trim((string) $id);
+                        }
+                    }
+                } elseif (isset($found['transaction_id']) && is_scalar($found['transaction_id']) && trim((string) $found['transaction_id']) !== '') {
+                    $txIds[] = trim((string) $found['transaction_id']);
+                }
+
+                return [
+                    'id'              => (string) ($found['id'] ?? $platformRef),
+                    'amount'          => (string) ($found['amount'] ?? ''),
+                    'currency'        => strtoupper(trim((string) ($found['currency'] ?? ''))),
+                    'status'          => $status,
+                    'is_paid'         => !empty($found['is_paid']) || $status === 'paid',
+                    'transaction_ids' => $txIds,
+                ];
+            }
+
+            $snapshot = $this->makeSnapshotStore()->findLatestForPlatformRef($platformRef);
+            if ($snapshot === null) {
+                return null;
+            }
+            $isPaid = in_array(strtolower((string) ($snapshot['status'] ?? '')), ['paid', 'paid_over'], true);
+
+            return [
+                'id'              => $platformRef,
+                'amount'          => (string) ($snapshot['amount'] ?? ''),
+                'currency'        => strtoupper(trim((string) ($snapshot['currency'] ?? ''))),
+                'status'          => $isPaid ? 'paid' : 'pending',
+                'is_paid'         => $isPaid,
+                'transaction_ids' => !empty($snapshot['transaction_id']) ? [(string) $snapshot['transaction_id']] : [],
+            ];
+        };
+    }
+
+    private function makePaymentApplier(): callable
+    {
+        if ($this->paymentApplier !== null) {
+            return $this->paymentApplier;
+        }
+
+        return static function (string $platformRef, string $amount, string $transactionId, array $eventData): void {
+            if (class_exists('\\Transactions', false) && method_exists('\\Transactions', 'successful')) {
+                \Transactions::successful($platformRef, [
+                    'transaction_id' => $transactionId,
+                    'invoice_id'     => (string) ($eventData['invoice_id'] ?? ''),
+                    'amount'         => $amount,
+                    'currency'       => (string) ($eventData['order']['currency'] ?? ''),
+                    'status'         => (string) ($eventData['status'] ?? 'paid'),
+                    'is_test'        => (bool) ($eventData['is_test'] ?? false),
+                ]);
+            }
+        };
+    }
+
+    private function makeNoteRecorder(): callable
+    {
+        return function (string $platformRef, string $note, array $context): void {
+            $safeNote = Config::redactSecrets($note);
+            $this->recordedNotes[] = [
+                'platform_ref' => $platformRef,
+                'note'         => $safeNote,
+                'context'      => $context,
+            ];
+            if (class_exists('\\Transactions', false) && method_exists('\\Transactions', 'addNote')) {
+                \Transactions::addNote($platformRef, $safeNote);
+            }
+            $level = ($context['severity'] ?? '') === 'warning' ? 'warning' : 'info';
+            ($this->resolveLogger())($level, $safeNote, $context);
+        };
+    }
+
+    private function resolveClock(): callable
+    {
+        return $this->clock ?: static fn (): int => time();
+    }
+
+    private function resolveLogger(): callable
+    {
+        return $this->logger ?: static function (string $level, string $message, array $context): void {
+        };
+    }
+
+    private function resolveLocale(): string
+    {
+        return Translation::resolveLocale($this->localeOverride);
+    }
+
+    /**
+     * @param array<string, mixed> $request
+     */
+    private function resolveSourceUrl(array $request): string
+    {
+        if ($this->sourceUrlOverride !== null && trim($this->sourceUrlOverride) !== '') {
+            return trim($this->sourceUrlOverride);
+        }
+        if (isset($request['source_url']) && is_string($request['source_url']) && trim($request['source_url']) !== '') {
+            return trim($request['source_url']);
+        }
+        if (defined('APP_URL') && is_string(constant('APP_URL')) && trim((string) constant('APP_URL')) !== '') {
+            return trim((string) constant('APP_URL'));
+        }
+        if (class_exists('\\Config', false) && method_exists('\\Config', 'get')) {
+            $url = \Config::get('general/url');
+            if (is_string($url) && trim($url) !== '') {
+                return trim($url);
+            }
+        }
+        if (isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST']) && trim($_SERVER['HTTP_HOST']) !== '') {
+            $scheme = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off') ? 'https' : 'http';
+            return $scheme . '://' . trim($_SERVER['HTTP_HOST']);
+        }
+
+        return '';
+    }
+
+    private function isWisecpAdminAuthenticated(): bool
+    {
+        if (class_exists('\\UserManager', false) && method_exists('\\UserManager', 'LoginCheck')) {
+            try {
+                if (\UserManager::LoginCheck('admin') === true) {
+                    return true;
+                }
+            } catch (\Throwable $e) {
+                return false;
+            }
+        }
+        if (class_exists('\\Admin', false) && property_exists('\\Admin', 'user') && !empty(\Admin::$user)) {
+            return true;
+        }
+        if (isset($_SESSION) && is_array($_SESSION) && !empty($_SESSION['admin_id'])) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<string, mixed> $request
+     */
+    private function hasValidCsrfToken(array $request): bool
+    {
+        if ($this->csrfVerifier !== null) {
+            return ($this->csrfVerifier)($request) === true;
+        }
+
+        $expected = '';
+        if (isset($_SESSION) && is_array($_SESSION)) {
+            foreach (['csrf_token', '_token', 'token'] as $sessionKey) {
+                if (isset($_SESSION[$sessionKey]) && is_string($_SESSION[$sessionKey]) && trim($_SESSION[$sessionKey]) !== '') {
+                    $expected = trim($_SESSION[$sessionKey]);
+                    break;
+                }
+            }
+        }
+
+        if ($expected === '') {
+            return false;
+        }
+
+        $provided = '';
+        foreach (['csrf_token', '_token'] as $key) {
+            if (isset($request[$key]) && is_string($request[$key]) && trim($request[$key]) !== '') {
+                $provided = trim($request[$key]);
+                break;
+            }
+        }
+        if ($provided === '' && isset($request['headers']) && is_array($request['headers'])) {
+            $provided = self::extractHeader($request['headers'], 'X-CSRF-Token');
+        }
+        if ($provided === '' && isset($_SERVER['HTTP_X_CSRF_TOKEN']) && is_string($_SERVER['HTTP_X_CSRF_TOKEN'])) {
+            $provided = trim($_SERVER['HTTP_X_CSRF_TOKEN']);
+        }
+
+        return $provided !== '' && hash_equals($expected, $provided);
+    }
+
     /**
      * @param array<string, mixed> $source
-     * @throws InvalidArgumentException
      */
     private function extractOrderId(array $source): string
     {
-        foreach (['checkout_id', 'order_id', 'id'] as $candidate) {
+        foreach (['checkout_id', 'order_id', 'invoice_id', 'id'] as $candidate) {
             if (isset($source[$candidate]) && (is_string($source[$candidate]) || is_int($source[$candidate]))) {
                 $clean = trim((string) $source[$candidate]);
                 if ($clean !== '') {
@@ -661,7 +1110,7 @@ class Paymos extends PaymentGatewayModule
             }
         }
 
-        throw new InvalidArgumentException('WISECP checkout_id is required to create a Paymos invoice.');
+        throw new \InvalidArgumentException('WISECP checkout_id is required to create a Paymos invoice.');
     }
 
     /**
@@ -672,14 +1121,14 @@ class Paymos extends PaymentGatewayModule
         foreach (['client_id', 'user_id'] as $key) {
             if (isset($source[$key]) && (is_string($source[$key]) || is_int($source[$key]))) {
                 $val = trim((string) $source[$key]);
-                if ($val !== '') {
+                if ($val !== '' && $val !== '0' && !str_contains($val, '@')) {
                     return 'wisecp-client-' . $val;
                 }
             }
         }
         if (isset($this->clientInfo['id']) && (is_string($this->clientInfo['id']) || is_int($this->clientInfo['id']))) {
             $val = trim((string) $this->clientInfo['id']);
-            if ($val !== '') {
+            if ($val !== '' && $val !== '0' && !str_contains($val, '@')) {
                 return 'wisecp-client-' . $val;
             }
         }
@@ -687,17 +1136,12 @@ class Paymos extends PaymentGatewayModule
         return null;
     }
 
-    /**
-     * Resolve WISECP currency code from ISO code string or WISECP numeric currency ID.
-     *
-     * @throws InvalidArgumentException
-     */
     private function resolveCurrencyCode(mixed $currency): string
     {
         if (is_int($currency) || (is_string($currency) && ctype_digit(trim($currency)))) {
             $cid = (int) $currency;
-            if (class_exists('Money', false) && method_exists('Money', 'Currency')) {
-                $resolved = Money::Currency($cid);
+            if (class_exists('\\Money', false) && method_exists('\\Money', 'Currency')) {
+                $resolved = \Money::Currency($cid);
                 if (is_array($resolved) && isset($resolved['code']) && is_string($resolved['code'])) {
                     return strtoupper(trim($resolved['code']));
                 }
@@ -711,26 +1155,173 @@ class Paymos extends PaymentGatewayModule
             return strtoupper(trim($currency));
         }
 
-        throw new InvalidArgumentException('Invoice currency code is required.');
+        throw new \InvalidArgumentException('Invoice currency code is required.');
     }
 
-    private function renderRedirectHtml(string $paymentUrl): string
+    private function assertSafePaymentUrl(string $url): string
+    {
+        $trimmed = trim($url);
+        $parts = parse_url($trimmed);
+        if (
+            $trimmed === ''
+            || filter_var($trimmed, FILTER_VALIDATE_URL) === false
+            || !is_array($parts)
+            || strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
+            || trim((string) ($parts['host'] ?? '')) === ''
+        ) {
+            throw new \RuntimeException('Paymos returned an invalid payment_url.');
+        }
+
+        return $trimmed;
+    }
+
+    private function renderRedirectHtml(string $paymentUrl, string $locale): string
     {
         $escapedUrl = htmlspecialchars($paymentUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $buttonText = htmlspecialchars(
-            (string) ($this->lang['pay-button'] ?? 'Continue to Paymos Hosted Checkout'),
-            ENT_QUOTES | ENT_SUBSTITUTE,
-            'UTF-8'
-        );
-        $noticeText = htmlspecialchars(
-            (string) ($this->lang['redirect-notice'] ?? 'You will be redirected to Paymos Hosted Checkout to complete your payment.'),
-            ENT_QUOTES | ENT_SUBSTITUTE,
-            'UTF-8'
-        );
+        $buttonText = htmlspecialchars(Translation::text('pay-button', $locale), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $noticeText = htmlspecialchars(Translation::text('redirect-notice', $locale), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
         return '<div class="paymos-payment-area">'
             . '<p>' . $noticeText . '</p>'
             . '<a class="paymos-checkout-button" href="' . $escapedUrl . '" rel="noopener noreferrer">' . $buttonText . '</a>'
             . '</div>';
+    }
+
+    private function renderConnectHtml(bool $connected, string $locale): string
+    {
+        $statusText = htmlspecialchars(
+            Translation::text($connected ? 'config_connection_connected' : 'config_connection_disconnected', $locale),
+            ENT_QUOTES | ENT_SUBSTITUTE,
+            'UTF-8'
+        );
+        $buttonText = htmlspecialchars(
+            Translation::text($connected ? 'connect_reconnect_button' : 'connect_button', $locale),
+            ENT_QUOTES | ENT_SUBSTITUTE,
+            'UTF-8'
+        );
+        $disconnectText = htmlspecialchars(Translation::text('connect_disconnect_button', $locale), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $callbackLabel = htmlspecialchars(Translation::text('connect_callback_label', $locale), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $webhookUrl = htmlspecialchars($this->get_webhook_url(), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+        $disconnectButton = $connected
+            ? ' <button type="button" id="paymos-disconnect-button" data-action="connect_disconnect">' . $disconnectText . '</button>'
+            : '';
+
+        return '<div id="paymos-connect-panel">'
+            . '<p class="paymos-connect-status">' . $statusText . '</p>'
+            . '<p class="paymos-webhook-endpoint">' . $callbackLabel . ' <code>' . $webhookUrl . '</code></p>'
+            . '<button type="button" id="paymos-connect-button" data-action="connect_start">' . $buttonText . '</button>'
+            . $disconnectButton
+            . '<div id="paymos-connect-feedback"></div>'
+            . '</div>';
+    }
+
+    /**
+     * @param array<string, mixed>  $data
+     * @param array<string, string> $extraHeaders
+     * @return array{status: int, headers: array<string, string>, body: string, data: array<string, mixed>, duplicate: bool}
+     */
+    private function emitWebhookResponse(
+        int $status,
+        array $data,
+        bool $duplicate,
+        bool $emitHttp,
+        array $extraHeaders = []
+    ): array {
+        $headers = array_merge(['Content-Type' => 'application/json; charset=utf-8'], $extraHeaders);
+        $encoded = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $body = is_string($encoded) ? $encoded : '{}';
+
+        if ($emitHttp) {
+            http_response_code($status);
+            if (!headers_sent()) {
+                foreach ($headers as $name => $value) {
+                    header($name . ': ' . $value, true);
+                }
+            }
+            echo $body;
+        }
+
+        return [
+            'status'    => $status,
+            'headers'   => $headers,
+            'body'      => $body,
+            'data'      => $data,
+            'duplicate' => $duplicate,
+        ];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private static function collectRequestHeaders(): array
+    {
+        $headers = [];
+        if (function_exists('getallheaders')) {
+            $raw = getallheaders();
+            if (is_array($raw)) {
+                foreach ($raw as $key => $value) {
+                    if (is_string($key) && is_scalar($value)) {
+                        $headers[$key] = trim((string) $value);
+                    }
+                }
+            }
+        }
+
+        foreach ($_SERVER as $key => $value) {
+            if (!is_string($key) || !is_scalar($value)) {
+                continue;
+            }
+            if (str_starts_with($key, 'HTTP_')) {
+                $name = str_replace('_', '-', substr($key, 5));
+                if (!isset($headers[$name])) {
+                    $headers[$name] = trim((string) $value);
+                }
+            }
+        }
+
+        return $headers;
+    }
+
+    /**
+     * @param array<int|string, mixed> $headers
+     */
+    private static function extractHeader(array $headers, string $target): string
+    {
+        $needle = strtolower($target);
+        foreach ($headers as $key => $value) {
+            if (is_string($key) && strtolower($key) === $needle) {
+                if (is_array($value) && isset($value[0]) && is_scalar($value[0])) {
+                    return trim((string) $value[0]);
+                }
+                if (is_scalar($value)) {
+                    return trim((string) $value);
+                }
+            }
+        }
+
+        return '';
+    }
+
+    private static function readPhpInputBounded(int $maxBytes): ?string
+    {
+        $stream = @fopen('php://input', 'rb');
+        if ($stream === false) {
+            return '';
+        }
+
+        try {
+            $data = stream_get_contents($stream, $maxBytes + 1);
+            if (!is_string($data)) {
+                return '';
+            }
+            if (strlen($data) > $maxBytes) {
+                return null;
+            }
+
+            return $data;
+        } finally {
+            fclose($stream);
+        }
     }
 }

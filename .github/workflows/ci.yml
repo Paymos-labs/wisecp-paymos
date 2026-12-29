@@ -11,15 +11,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php-version: ["8.1", "8.2", "8.3", "8.4"]
+        php-version: ['8.1', '8.2', '8.3', '8.4']
     steps:
       - uses: actions/checkout@v4
 
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php-version }}
-          extensions: curl, hash, json, mbstring
+          extensions: curl, hash, json, mbstring, openssl, pdo, pdo_sqlite
           tools: composer
+
+      - name: Clone pinned paymos/php-sdk
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/sdk"
+          git clone --depth 1 --branch v1.14.1 https://github.com/Paymos-labs/php-sdk.git "$RUNNER_TEMP/sdk"
 
       - name: Validate composer.json
         run: composer validate --strict
@@ -31,44 +37,23 @@ jobs:
             php -l "$file"
           done < <(find . -type f -name '*.php' -not -path './vendor/*' -print0)
 
-      - name: Install dev dependencies (PHPUnit)
-        run: composer install --no-interaction --prefer-dist --no-progress
-
-      - name: Run PHPUnit test suite
-        run: composer test
-
-      - name: Run standalone zero-dependency test runner
-        run: composer test:standalone
-
-      - name: Build and verify WISECP release zip archive
+      - name: Verify version marker parity
         run: |
           set -euo pipefail
-          VERSION="$(php -r 'require "coremio/modules/Payment/Paymos/src/Constants.php"; echo \Paymos\Wisecp\Constants::PLUGIN_VERSION;')"
-          CONFIG_VERSION="$(php -r '$c = require "coremio/modules/Payment/Paymos/config.php"; echo $c["meta"]["version"] ?? "";')"
-          if [[ "$VERSION" != "$CONFIG_VERSION" ]]; then
-            echo "Version mismatch: Constants=${VERSION} vs config.php=${CONFIG_VERSION}" >&2
-            exit 1
-          fi
-          ZIP_PATH="dist/Paymos-WISECP-${VERSION}.zip"
-          php scripts/build-zip.php --output="$ZIP_PATH"
-          unzip -t "$ZIP_PATH"
-          php -r '
-            require "scripts/build-zip.php";
-            $zipPath = $argv[1] ?? "";
-            $entries = \Paymos\Wisecp\Build\listZipEntries($zipPath);
-            if (!in_array("coremio/modules/Payment/Paymos/Paymos.php", $entries, true)) {
-              fwrite(STDERR, "Missing coremio/modules/Payment/Paymos/Paymos.php in release archive\n");
+          PAYMOS_SDK_SRC="$RUNNER_TEMP/sdk/src" php -r '
+            require "coremio/modules/Payment/Paymos/src/Autoloader.php";
+            \Paymos\Wisecp\Internal\Autoloader::register();
+            $v1 = \Paymos\Wisecp\Internal\Config::PLUGIN_VERSION;
+            $cfg = require "coremio/modules/Payment/Paymos/config.php";
+            $v2 = (string) ($cfg["meta"]["version"] ?? "");
+            if (!preg_match("/^\d+\.\d+\.\d+$/", $v1) || $v1 !== $v2) {
+              fwrite(STDERR, "Version marker mismatch: Config={$v1} vs config.php={$v2}\n");
               exit(1);
             }
-            if (!in_array("coremio/modules/Payment/Paymos/config.php", $entries, true)) {
-              fwrite(STDERR, "Missing coremio/modules/Payment/Paymos/config.php in release archive\n");
-              exit(1);
-            }
-            foreach ($entries as $entry) {
-              if (preg_match("#^(tests|vendor|\.github|scripts|dist)/|^(composer\.json|phpunit\.xml\.dist|\.gitignore)$#", $entry)) {
-                fwrite(STDERR, "Non-runtime file found in release zip: {$entry}\n");
-                exit(1);
-              }
-            }
-            echo "Verified WISECP release archive cleanly: {$zipPath} (" . count($entries) . " entries)\n";
-          ' -- "$ZIP_PATH"
+            echo "Version marker parity OK: {$v1}\n";
+          '
+
+      - name: Run standalone test suite against pinned php-sdk
+        env:
+          PAYMOS_SDK_SRC: ${{ runner.temp }}/sdk/src
+        run: php tests/run.php

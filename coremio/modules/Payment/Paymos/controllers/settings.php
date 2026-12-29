@@ -1,7 +1,11 @@
 <?php
 
 /**
- * Paymos Payments for WISECP v5 — Admin Settings Controller (Write-Only Secrets).
+ * Paymos Payments for WISECP v5 — Admin Settings & One-Click Connect Controller.
+ *
+ * Saves ONLY non-secret module mode (`sandbox` | `live`) and dispatches
+ * admin+CSRF protected One-Click Connect / Disconnect operations.
+ * ZERO manual API key, API secret, project ID, or webhook secret fields.
  *
  * @package Paymos\Wisecp
  * @link    https://paymos.io/docs/overview
@@ -12,44 +16,131 @@
 
 declare(strict_types=1);
 
-use Paymos\Wisecp\Client;
-use Paymos\Wisecp\Constants;
-use Paymos\Wisecp\Redactor;
+require_once dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . 'Autoloader.php';
+\Paymos\Wisecp\Internal\Autoloader::register();
 
-if (!class_exists(Constants::class, false)) {
-    spl_autoload_register(static function (string $class): void {
-        $prefix = 'Paymos\\Wisecp\\';
-        if (!str_starts_with($class, $prefix)) {
-            return;
-        }
-        $relative = substr($class, strlen($prefix));
-        $file = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'src' . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, $relative) . '.php';
-        if (is_file($file)) {
-            require_once $file;
-        }
-    });
-}
+use Paymos\Wisecp\Internal\Config;
+use Paymos\Wisecp\Internal\Translation;
 
 if (!function_exists('paymos_wisecp_save_settings')) {
     /**
-     * Validate and merge WISECP admin Paymos settings with write-only secret semantics.
+     * Validate and save WISECP admin Paymos settings (mode only) or handle Connect/Disconnect actions.
      *
-     * Empty secret inputs preserve previously stored credentials unless an explicit
-     * clear flag (clear_live_prev_webhook_secret / clear_test_prev_webhook_secret) is set.
+     * Enforces administrator authentication and CSRF verification fail-closed.
+     * Strips any legacy manual secret fields so credentials are NEVER written into config.php.
      *
      * @param array<string, mixed> $input
      * @param array<string, mixed> $existingConfig
      * @param array<string, mixed> $lang
-     * @return array{status:'successful'|'error', message:string, config:array<string, mixed>}
+     * @return array{
+     *   status: 'successful'|'error',
+     *   http_status: int,
+     *   message: string,
+     *   config: array<string, mixed>,
+     *   data?: array<string, mixed>
+     * }
      */
-    function paymos_wisecp_save_settings(array $input, array $existingConfig, array $lang = []): array
-    {
+    function paymos_wisecp_save_settings(
+        array $input,
+        array $existingConfig,
+        array $lang = [],
+        ?\Paymos $gateway = null
+    ): array {
+        $locale = isset($input['locale']) && is_string($input['locale']) ? $input['locale'] : null;
+        $module = $gateway ?? (class_exists('\\Paymos', false) ? new \Paymos() : null);
+
+        if ($module !== null) {
+            $authError = $module->enforceAdminAuth($input, 'connect', true);
+            if ($authError !== null) {
+                return [
+                    'status'      => 'error',
+                    'http_status' => $authError['status'],
+                    'message'     => (string) ($authError['body']['message'] ?? Translation::text('settings_access_denied', $locale)),
+                    'config'      => $existingConfig,
+                    'data'        => $authError['body'],
+                ];
+            }
+        } else {
+            return [
+                'status'      => 'error',
+                'http_status' => 500,
+                'message'     => 'Paymos module is not loaded.',
+                'config'      => $existingConfig,
+            ];
+        }
+
+        $action = isset($input['action']) && is_string($input['action'])
+            ? strtolower(trim($input['action']))
+            : 'save';
+
+        if ($action === 'connect_start') {
+            $res = $module->connectStart($input);
+            return [
+                'status'      => $res['status'] === 200 ? 'successful' : 'error',
+                'http_status' => $res['status'],
+                'message'     => $res['status'] === 200
+                    ? Translation::text('connect_waiting', $locale)
+                    : (string) ($res['body']['error'] ?? Translation::text('connect_failed', $locale)),
+                'config'      => $existingConfig,
+                'data'        => $res['body'],
+            ];
+        }
+
+        if ($action === 'connect_poll') {
+            $res = $module->connectPoll($input);
+            return [
+                'status'      => $res['status'] === 200 ? 'successful' : 'error',
+                'http_status' => $res['status'],
+                'message'     => $res['status'] === 200
+                    ? (string) ($res['body']['status'] ?? 'connected')
+                    : (string) ($res['body']['error'] ?? Translation::text('connect_failed', $locale)),
+                'config'      => $existingConfig,
+                'data'        => $res['body'],
+            ];
+        }
+
+        if ($action === 'connect_disconnect') {
+            $res = $module->connectDisconnect($input);
+            return [
+                'status'      => $res['status'] === 200 ? 'successful' : 'error',
+                'http_status' => $res['status'],
+                'message'     => $res['status'] === 200
+                    ? Translation::text('config_connection_disconnected', $locale)
+                    : (string) ($res['body']['error'] ?? Translation::text('connect_failed', $locale)),
+                'config'      => $existingConfig,
+                'data'        => $res['body'],
+            ];
+        }
+
         $existingSettings = isset($existingConfig['settings']) && is_array($existingConfig['settings'])
             ? $existingConfig['settings']
             : [];
 
-        $submittedSecrets = [];
+        $rawMode = $input['mode'] ?? ($existingSettings['mode'] ?? Config::ENV_SANDBOX);
+        if (!is_scalar($rawMode)) {
+            return [
+                'status'      => 'error',
+                'http_status' => 400,
+                'message'     => Translation::text('settings_invalid_mode', $locale),
+                'config'      => $existingConfig,
+            ];
+        }
+
+        $mode = strtolower(trim((string) $rawMode));
+        if (!in_array($mode, [Config::ENV_SANDBOX, Config::ENV_LIVE], true)) {
+            return [
+                'status'      => 'error',
+                'http_status' => 400,
+                'message'     => Translation::text('settings_invalid_mode', $locale),
+                'config'      => $existingConfig,
+            ];
+        }
+
+        // Preserve non-secret WISECP gateway fields only; explicitly strip any legacy secret keys.
+        $cleanSettings = $existingSettings;
         foreach ([
+            'environment',
+            'project_id',
             'live_api_key',
             'live_api_secret',
             'live_webhook_secret',
@@ -58,203 +149,36 @@ if (!function_exists('paymos_wisecp_save_settings')) {
             'test_api_secret',
             'test_webhook_secret',
             'test_prev_webhook_secret',
-        ] as $secretField) {
-            if (isset($input[$secretField]) && is_string($input[$secretField]) && trim($input[$secretField]) !== '') {
-                $submittedSecrets[] = trim($input[$secretField]);
-            }
+            'api_key',
+            'api_secret',
+            'webhook_secret',
+            'customer_fee_percent',
+            'webhook_tolerance',
+        ] as $forbiddenKey) {
+            unset($cleanSettings[$forbiddenKey]);
         }
 
-        $fail = static function (string $detail) use ($existingConfig, $submittedSecrets): array {
-            return [
-                'status'  => 'error',
-                'message' => Redactor::sanitizeForDisplay($detail, $submittedSecrets),
-                'config'  => $existingConfig,
-            ];
-        };
-
-        $environment = strtolower(trim((string) ($input['environment'] ?? ($existingSettings['environment'] ?? 'sandbox'))));
-        if ($environment !== 'live' && $environment !== 'sandbox') {
-            return $fail('Environment must be either "live" or "sandbox".');
-        }
-
-        $projectId = trim((string) ($input['project_id'] ?? ($existingSettings['project_id'] ?? '')));
-        try {
-            Client::validateProjectId($projectId);
-        } catch (InvalidArgumentException $e) {
-            return $fail($e->getMessage());
-        }
-
-        $resolveWriteOnlySecret = static function (string $field, string $clearFlag = '') use ($input, $existingSettings): string {
-            if ($clearFlag !== '' && !empty($input[$clearFlag])) {
-                return '';
-            }
-            $incoming = isset($input[$field]) && is_string($input[$field]) ? trim($input[$field]) : '';
-            if ($incoming !== '') {
-                return $incoming;
-            }
-
-            return isset($existingSettings[$field]) && is_string($existingSettings[$field])
-                ? trim($existingSettings[$field])
-                : '';
-        };
-
-        $resolveWriteOnlyApiKey = static function (string $field) use ($input, $existingSettings): array {
-            $existing = isset($existingSettings[$field]) && is_string($existingSettings[$field])
-                ? trim($existingSettings[$field])
-                : '';
-
-            if (!array_key_exists($field, $input)) {
-                return ['ok' => true, 'value' => $existing, 'error' => null];
-            }
-
-            $incoming = is_string($input[$field]) ? trim($input[$field]) : '';
-            if ($incoming === '') {
-                return ['ok' => true, 'value' => $existing, 'error' => null];
-            }
-
-            if (
-                $existing !== ''
-                && ($incoming === Redactor::maskKey($existing) || str_contains($incoming, '****'))
-            ) {
-                return ['ok' => true, 'value' => $existing, 'error' => null];
-            }
-
-            if (str_contains($incoming, '*') || str_contains($incoming, '****')) {
-                return [
-                    'ok'    => false,
-                    'value' => $existing,
-                    'error' => 'API key must not contain masked placeholder characters ("*").',
-                ];
-            }
-
-            return ['ok' => true, 'value' => $incoming, 'error' => null];
-        };
-
-        $liveApiKeyRes = $resolveWriteOnlyApiKey('live_api_key');
-        if (!$liveApiKeyRes['ok']) {
-            return $fail((string) $liveApiKeyRes['error']);
-        }
-        $liveApiKey = (string) $liveApiKeyRes['value'];
-
-        $testApiKeyRes = $resolveWriteOnlyApiKey('test_api_key');
-        if (!$testApiKeyRes['ok']) {
-            return $fail((string) $testApiKeyRes['error']);
-        }
-        $testApiKey = (string) $testApiKeyRes['value'];
-
-        $liveApiSecret = $resolveWriteOnlySecret('live_api_secret');
-        $testApiSecret = $resolveWriteOnlySecret('test_api_secret');
-        $liveWebhookSecret = $resolveWriteOnlySecret('live_webhook_secret');
-        $livePrevWebhookSecret = $resolveWriteOnlySecret('live_prev_webhook_secret', 'clear_live_prev_webhook_secret');
-        $testWebhookSecret = $resolveWriteOnlySecret('test_webhook_secret');
-        $testPrevWebhookSecret = $resolveWriteOnlySecret('test_prev_webhook_secret', 'clear_test_prev_webhook_secret');
-
-        // Validate Live credentials when configured or active
-        if ($environment === 'live' || $liveApiKey !== '' || $liveApiSecret !== '') {
-            if ($liveApiKey === '' || $liveApiSecret === '') {
-                return $fail('Live mode requires both Live Payment API Key (pk_live_*) and Live API Secret (sk_live_*).');
-            }
-            try {
-                $liveMeta = Redactor::validateCredentialPair($liveApiKey, $liveApiSecret);
-            } catch (InvalidArgumentException $e) {
-                return $fail($e->getMessage());
-            }
-            if ($liveMeta['role'] !== 'payment') {
-                return $fail('WISECP checkout requires a Payment API key (pk_live_*), not a Payout key (rk_*).');
-            }
-            if ($liveMeta['environment'] !== 'live') {
-                return $fail('Live API key and secret must use pk_live_* and sk_live_* prefixes.');
-            }
-        }
-
-        // Validate Sandbox credentials when configured or active
-        if ($environment === 'sandbox' || $testApiKey !== '' || $testApiSecret !== '') {
-            if ($testApiKey === '' || $testApiSecret === '') {
-                return $fail('Sandbox mode requires both Sandbox Payment API Key (pk_test_*) and Sandbox API Secret (sk_test_*).');
-            }
-            try {
-                $testMeta = Redactor::validateCredentialPair($testApiKey, $testApiSecret);
-            } catch (InvalidArgumentException $e) {
-                return $fail($e->getMessage());
-            }
-            if ($testMeta['role'] !== 'payment') {
-                return $fail('WISECP checkout requires a Payment API key (pk_test_*), not a Payout key (rk_*).');
-            }
-            if ($testMeta['environment'] !== 'sandbox') {
-                return $fail('Sandbox API key and secret must use pk_test_* and sk_test_* prefixes.');
-            }
-        }
-
-        // Validate webhook secrets (any non-empty secret must be valid whsec_*)
-        foreach ([
-            'Live webhook secret'          => $liveWebhookSecret,
-            'Previous live webhook secret' => $livePrevWebhookSecret,
-            'Sandbox webhook secret'       => $testWebhookSecret,
-            'Previous sandbox webhook secret' => $testPrevWebhookSecret,
-        ] as $label => $secretVal) {
-            if ($secretVal === '') {
-                continue;
-            }
-            try {
-                Redactor::validateWebhookSecret($secretVal);
-            } catch (InvalidArgumentException) {
-                return $fail("{$label} must match whsec_<printable-ascii> without whitespace or control characters.");
-            }
-        }
-
-        $rawFee = $input['customer_fee_percent'] ?? ($existingSettings['customer_fee_percent'] ?? 0);
-        if (is_bool($rawFee)) {
-            return $fail('Customer fee percent must be an integer between 0 and 100.');
-        }
-        $feePercent = filter_var($rawFee, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 100]]);
-        if (!is_int($feePercent)) {
-            return $fail('Customer fee percent must be an integer between 0 and 100.');
-        }
-
-        $rawTolerance = $input['webhook_tolerance'] ?? ($existingSettings['webhook_tolerance'] ?? Constants::DEFAULT_WEBHOOK_TOLERANCE_SECONDS);
-        if (is_bool($rawTolerance)) {
-            return $fail('Webhook replay tolerance must be an integer between 0 and 86400 seconds.');
-        }
-        $tolerance = filter_var(
-            $rawTolerance,
-            FILTER_VALIDATE_INT,
-            ['options' => ['min_range' => Constants::MIN_WEBHOOK_TOLERANCE_SECONDS, 'max_range' => Constants::MAX_WEBHOOK_TOLERANCE_SECONDS]]
-        );
-        if (!is_int($tolerance)) {
-            return $fail('Webhook replay tolerance must be an integer between 0 and 86400 seconds.');
-        }
+        $cleanSettings['mode'] = $mode;
 
         $updatedConfig = $existingConfig;
         if (!isset($updatedConfig['meta']) || !is_array($updatedConfig['meta'])) {
             $updatedConfig['meta'] = [
                 'name'    => 'Paymos',
-                'version' => Constants::PLUGIN_VERSION,
+                'version' => Config::PLUGIN_VERSION,
                 'logo'    => 'logo.svg',
             ];
         }
-        $updatedConfig['settings'] = array_merge($existingSettings, [
-            'environment'              => $environment,
-            'project_id'               => $projectId,
-            'live_api_key'             => $liveApiKey,
-            'live_api_secret'          => $liveApiSecret,
-            'live_webhook_secret'      => $liveWebhookSecret,
-            'live_prev_webhook_secret' => $livePrevWebhookSecret,
-            'test_api_key'             => $testApiKey,
-            'test_api_secret'          => $testApiSecret,
-            'test_webhook_secret'      => $testWebhookSecret,
-            'test_prev_webhook_secret' => $testPrevWebhookSecret,
-            'customer_fee_percent'     => $feePercent,
-            'webhook_tolerance'        => $tolerance,
-        ]);
+        $updatedConfig['settings'] = $cleanSettings;
 
         $successMessage = isset($lang['success1']) && is_string($lang['success1']) && $lang['success1'] !== ''
             ? $lang['success1']
-            : 'Paymos gateway settings saved successfully.';
+            : Translation::text('success1', $locale);
 
         return [
-            'status'  => 'successful',
-            'message' => $successMessage,
-            'config'  => $updatedConfig,
+            'status'      => 'successful',
+            'http_status' => 200,
+            'message'     => $successMessage,
+            'config'      => $updatedConfig,
         ];
     }
 }
@@ -265,7 +189,7 @@ if (isset($controller) && is_object($controller) && isset($config) && is_array($
     $langData = isset($lang) && is_array($lang) ? $lang : [];
     $outcome = paymos_wisecp_save_settings($postInput, $config, $langData);
 
-    if ($outcome['status'] === 'successful') {
+    if ($outcome['status'] === 'successful' && (($postInput['action'] ?? 'save') === 'save')) {
         $configPath = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'config.php';
         if (class_exists('Utility', false) && method_exists('Utility', 'array_export') && class_exists('FileManager', false) && method_exists('FileManager', 'file_write')) {
             $exported = "<?php\n\ndeclare(strict_types=1);\n\nreturn " . Utility::array_export($outcome['config'], ['pwith' => true]) . ";\n";
@@ -274,10 +198,15 @@ if (isset($controller) && is_object($controller) && isset($config) && is_array($
         $config = $outcome['config'];
     }
 
+    http_response_code($outcome['http_status']);
     if (class_exists('Utility', false) && method_exists('Utility', 'jencode')) {
-        echo Utility::jencode([
+        $response = [
             'status'  => $outcome['status'],
             'message' => $outcome['message'],
-        ]);
+        ];
+        if (isset($outcome['data'])) {
+            $response['data'] = $outcome['data'];
+        }
+        echo Utility::jencode($response);
     }
 }

@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/wisecp-paymos",
-  "source_commit": "7091db1de0bc7abbefb3a007926595e12ab90db3",
-  "version": "1.0.0"
+  "source_commit": "03fc1009d0140afbcd54e02a626ee92537c05508",
+  "version": "1.1.0"
 }

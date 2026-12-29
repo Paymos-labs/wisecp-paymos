@@ -44,23 +44,101 @@ if (!class_exists('PaymentGatewayModule', false)) {
     }
 }
 
+if (!class_exists('Config', false)) {
+    final class Config
+    {
+        /** @var array<string, mixed> */
+        private static array $values = [];
+
+        public static function reset(): void
+        {
+            self::$values = [];
+        }
+
+        public static function set(string $path, mixed $value): void
+        {
+            self::$values[$path] = $value;
+        }
+
+        public static function get(string $path): mixed
+        {
+            return self::$values[$path] ?? null;
+        }
+    }
+}
+
+if (!class_exists('Admin', false)) {
+    final class Admin
+    {
+        public static mixed $user = null;
+
+        public static function reset(): void
+        {
+            self::$user = null;
+        }
+    }
+}
+
+if (!class_exists('UserManager', false)) {
+    final class UserManager
+    {
+        public static bool $adminLoggedIn = false;
+
+        public static function reset(): void
+        {
+            self::$adminLoggedIn = false;
+        }
+
+        public static function LoginCheck(string $type = 'user'): bool
+        {
+            return $type === 'admin' && self::$adminLoggedIn;
+        }
+    }
+}
+
 if (!class_exists('Transactions', false)) {
     final class Transactions
     {
-        /** @var list<array{order_id:int|string, data:array<string, mixed>}> */
+        /** @var array<string, array<string, mixed>> */
+        public static array $records = [];
+
+        /** @var list<array{order_id: int|string, data: array<string, mixed>}> */
         public static array $successfulCalls = [];
 
-        /** @var list<array{order_id:int|string, data:array<string, mixed>}> */
+        /** @var list<array{order_id: int|string, data: array<string, mixed>}> */
         public static array $failedCalls = [];
 
-        /** @var list<array{order_id:int|string, note:string}> */
+        /** @var list<array{order_id: int|string, data: array<string, mixed>}> */
+        public static array $refundedCalls = [];
+
+        /** @var list<array{order_id: int|string, note: string}> */
         public static array $notes = [];
 
         public static function reset(): void
         {
+            self::$records = [];
             self::$successfulCalls = [];
             self::$failedCalls = [];
+            self::$refundedCalls = [];
             self::$notes = [];
+        }
+
+        /**
+         * @param array<string, mixed> $record
+         */
+        public static function put(int|string $orderId, array $record): void
+        {
+            $key = (string) $orderId;
+            $record['id'] = $key;
+            self::$records[$key] = $record;
+        }
+
+        /**
+         * @return array<string, mixed>|null
+         */
+        public static function find(int|string $orderId): ?array
+        {
+            return self::$records[(string) $orderId] ?? null;
         }
 
         /**
@@ -72,6 +150,20 @@ if (!class_exists('Transactions', false)) {
                 'order_id' => $orderId,
                 'data'     => $data,
             ];
+
+            $key = (string) $orderId;
+            if (isset(self::$records[$key])) {
+                self::$records[$key]['status'] = 'paid';
+                self::$records[$key]['is_paid'] = true;
+                if (isset($data['transaction_id']) && is_string($data['transaction_id'])) {
+                    self::$records[$key]['transaction_id'] = $data['transaction_id'];
+                    $existingIds = isset(self::$records[$key]['transaction_ids']) && is_array(self::$records[$key]['transaction_ids'])
+                        ? self::$records[$key]['transaction_ids']
+                        : [];
+                    $existingIds[] = $data['transaction_id'];
+                    self::$records[$key]['transaction_ids'] = array_values(array_unique($existingIds));
+                }
+            }
 
             return true;
         }
@@ -85,6 +177,25 @@ if (!class_exists('Transactions', false)) {
                 'order_id' => $orderId,
                 'data'     => $data,
             ];
+
+            return true;
+        }
+
+        /**
+         * @param array<string, mixed> $data
+         */
+        public static function refunded(int|string $orderId, array $data = []): bool
+        {
+            self::$refundedCalls[] = [
+                'order_id' => $orderId,
+                'data'     => $data,
+            ];
+
+            $key = (string) $orderId;
+            if (isset(self::$records[$key])) {
+                self::$records[$key]['status'] = 'refunded';
+                self::$records[$key]['is_refunded'] = true;
+            }
 
             return true;
         }
@@ -104,7 +215,7 @@ if (!class_exists('Transactions', false)) {
 if (!class_exists('Money', false)) {
     final class Money
     {
-        /** @var array<int, array{id:int, code:string}> */
+        /** @var array<int, array{id: int, code: string}> */
         private const CURRENCIES = [
             1 => ['id' => 1, 'code' => 'USD'],
             2 => ['id' => 2, 'code' => 'EUR'],
@@ -114,7 +225,7 @@ if (!class_exists('Money', false)) {
         ];
 
         /**
-         * @return array{id:int, code:string}|null
+         * @return array{id: int, code: string}|null
          */
         public static function Currency(int $cid): ?array
         {

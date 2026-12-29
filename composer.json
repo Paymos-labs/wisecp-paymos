@@ -1,6 +1,6 @@
 {
     "name": "paymos/wisecp-paymos",
-    "description": "Paymos Payments gateway module for WISECP v5: accept USDT, USDC, USD1, DAI, and gold-backed XAUT via Paymos Hosted Checkout with HMAC-SHA256 verified webhooks and reverse-verification.",
+    "description": "Paymos Payments gateway module for WISECP v5 built on paymos/php-sdk with One-Click Connect, AES-256-GCM credential storage, reverse-verified webhooks, and async-safe refunds.",
     "type": "library",
     "license": "MIT",
     "homepage": "https://paymos.io",
@@ -35,14 +35,17 @@
         "ext-curl": "*",
         "ext-hash": "*",
         "ext-json": "*",
-        "ext-mbstring": "*"
+        "ext-mbstring": "*",
+        "ext-openssl": "*",
+        "ext-pdo": "*",
+        "paymos/php-sdk": "^1.14"
     },
     "require-dev": {
         "phpunit/phpunit": "^10.5 || ^11.0"
     },
     "autoload": {
         "psr-4": {
-            "Paymos\\Wisecp\\": "coremio/modules/Payment/Paymos/src/"
+            "Paymos\\Wisecp\\Internal\\": "coremio/modules/Payment/Paymos/src/"
         }
     },
     "autoload-dev": {
@@ -53,7 +56,6 @@
     "scripts": {
         "lint": "php -r \"foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator('.')) as \\$f) { if (\\$f->isFile() && \\$f->getExtension() === 'php' && !str_contains(str_replace('\\\\', '/', \\$f->getPathname()), '/vendor/')) { passthru('php -l ' . escapeshellarg(\\$f->getPathname()), \\$rc); if (\\$rc !== 0) exit(\\$rc); } }\"",
         "test": "phpunit",
-        "test:standalone": "php tests/run.php",
-        "build:zip": "php scripts/build-zip.php"
+        "test:standalone": "php tests/run.php"
     }
 }

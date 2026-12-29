@@ -2,7 +2,7 @@
 
 /**
  * Standalone zero-dependency test runner for Paymos WISECP v5 payment gateway plugin.
- * Executes every PHPUnit-compatible tests/*Test.php suite without requiring Composer.
+ * Executes every PHPUnit-compatible tests/*Test.php suite against paymos/php-sdk.
  *
  * @link    https://paymos.io/docs/overview
  * @license https://opensource.org/licenses/MIT MIT License

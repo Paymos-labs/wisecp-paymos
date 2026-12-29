@@ -17,28 +17,20 @@ namespace {
         require_once $vendorAutoload;
     }
 
+    require_once dirname(__DIR__)
+        . DIRECTORY_SEPARATOR . 'coremio'
+        . DIRECTORY_SEPARATOR . 'modules'
+        . DIRECTORY_SEPARATOR . 'Payment'
+        . DIRECTORY_SEPARATOR . 'Paymos'
+        . DIRECTORY_SEPARATOR . 'src'
+        . DIRECTORY_SEPARATOR . 'Autoloader.php';
+    \Paymos\Wisecp\Internal\Autoloader::register();
+
     spl_autoload_register(static function (string $class): void {
         $testPrefix = 'Paymos\\Wisecp\\Tests\\';
         if (str_starts_with($class, $testPrefix)) {
             $relative = substr($class, strlen($testPrefix));
             $path = __DIR__ . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, $relative) . '.php';
-            if (is_file($path)) {
-                require_once $path;
-            }
-
-            return;
-        }
-
-        $srcPrefix = 'Paymos\\Wisecp\\';
-        if (str_starts_with($class, $srcPrefix)) {
-            $relative = substr($class, strlen($srcPrefix));
-            $path = dirname(__DIR__)
-                . DIRECTORY_SEPARATOR . 'coremio'
-                . DIRECTORY_SEPARATOR . 'modules'
-                . DIRECTORY_SEPARATOR . 'Payment'
-                . DIRECTORY_SEPARATOR . 'Paymos'
-                . DIRECTORY_SEPARATOR . 'src'
-                . DIRECTORY_SEPARATOR . str_replace('\\', DIRECTORY_SEPARATOR, $relative) . '.php';
             if (is_file($path)) {
                 require_once $path;
             }

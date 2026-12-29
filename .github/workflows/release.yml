@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: curl, hash, json, mbstring, openssl, pdo, zip
+
+      - name: Clone pinned paymos/php-sdk
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/sdk"
+          git clone --depth 1 --branch v1.14.1 https://github.com/Paymos-labs/php-sdk.git "$RUNNER_TEMP/sdk"
+
+      - name: Build deterministic release ZIP with vendored paymos/php-sdk
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          SDK_DIR: ${{ runner.temp }}/sdk
+        run: |
+          set -euo pipefail
+          SDK_COMMIT="$(git -C "$SDK_DIR" rev-parse HEAD)"
+          STAGE_DIR="$RUNNER_TEMP/wisecp-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          cp -R coremio "$STAGE_DIR/coremio"
+          for doc in README.md README.ru.md README.tr.md README.zh-CN.md README.de.md README.es.md CHANGELOG.md LICENSE SECURITY.md; do
+            if [[ -f "$doc" ]]; then
+              cp "$doc" "$STAGE_DIR/$doc"
+            fi
+          done
+
+          VENDOR_ROOT="$STAGE_DIR/coremio/modules/Payment/Paymos/vendor"
+          SDK_DEST="$VENDOR_ROOT/paymos/php-sdk"
+          mkdir -p "$SDK_DEST"
+          cp -R "$SDK_DIR/src" "$SDK_DEST/src"
+          cp "$SDK_DIR/LICENSE" "$SDK_DEST/LICENSE"
+
+          cat > "$VENDOR_ROOT/autoload.php" <<'EOF'
+          <?php
+
+          spl_autoload_register(static function ($class) {
+              $prefix = 'Paymos\\';
+              if (strncmp($class, $prefix, strlen($prefix)) !== 0) {
+                  return;
+              }
+              if (strncmp($class, 'Paymos\\Wisecp\\', strlen('Paymos\\Wisecp\\')) === 0) {
+                  return;
+              }
+              $relative = substr($class, strlen($prefix));
+              $file = __DIR__ . '/paymos/php-sdk/src/' . str_replace('\\', '/', $relative) . '.php';
+              if (is_readable($file)) {
+                  require_once $file;
+              }
+          });
+          EOF
+
+          ZIP_NAME="paymos-wisecp-${RELEASE_TAG}.zip"
+          SHA_NAME="${ZIP_NAME}.sha256"
+
+          php -r '
+            $sdkDest = $argv[1];
+            $sdkCommit = strtolower($argv[2]);
+            $stageDir = $argv[3];
+            $zipPath = $argv[4];
+
+            $versionFile = $sdkDest . "/src/Version.php";
+            $versionText = file_get_contents($versionFile);
+            if (!is_string($versionText) || !preg_match("/public\s+const\s+VERSION\s*=\s*\x27(\d+\.\d+\.\d+)\x27\s*;/", $versionText, $m)) {
+                fwrite(STDERR, "Could not read Version.php from vendored SDK\n");
+                exit(1);
+            }
+            $sdkVersion = $m[1];
+
+            $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($sdkDest, FilesystemIterator::SKIP_DOTS));
+            $sdkFiles = [];
+            foreach ($it as $file) {
+                if ($file->isFile()) {
+                    $rel = str_replace("\\", "/", substr($file->getPathname(), strlen($sdkDest) + 1));
+                    $sdkFiles[$rel] = $file->getPathname();
+                }
+            }
+            ksort($sdkFiles, SORT_STRING);
+
+            $entries = [];
+            $digestLines = [];
+            foreach ($sdkFiles as $rel => $fullPath) {
+                $hash = hash_file("sha256", $fullPath);
+                $size = filesize($fullPath);
+                $entries[] = [
+                    "path" => $rel,
+                    "sha256" => $hash,
+                    "size" => $size,
+                ];
+                $digestLines[] = $rel . "\n" . $hash . "\n" . $size;
+            }
+            $bundleSha = hash("sha256", implode("\n", $digestLines) . "\n");
+            $manifest = [
+                "schema" => 1,
+                "package" => "paymos/php-sdk",
+                "version" => $sdkVersion,
+                "tag" => "v" . $sdkVersion,
+                "source_commit" => $sdkCommit,
+                "sha256" => $bundleSha,
+                "files" => $entries,
+            ];
+            file_put_contents(
+                $sdkDest . "/bundle-manifest.json",
+                json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
+            );
+
+            $zip = new ZipArchive();
+            if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+                fwrite(STDERR, "Failed to open ZIP archive {$zipPath}\n");
+                exit(1);
+            }
+
+            $stageIt = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($stageDir, FilesystemIterator::SKIP_DOTS));
+            $packFiles = [];
+            foreach ($stageIt as $file) {
+                if ($file->isFile()) {
+                    $rel = str_replace("\\", "/", substr($file->getPathname(), strlen($stageDir) + 1));
+                    $packFiles[$rel] = $file->getPathname();
+                }
+            }
+            ksort($packFiles, SORT_STRING);
+
+            $fixedMtime = 315532800; // 1980-01-01 00:00:00 UTC
+            foreach ($packFiles as $rel => $fullPath) {
+                $zip->addFile($fullPath, $rel);
+                if (method_exists($zip, "setMtimeName")) {
+                    $zip->setMtimeName($rel, $fixedMtime);
+                }
+            }
+            $zip->close();
+            echo "Built {$zipPath} with " . count($packFiles) . " files (SDK v{$sdkVersion})\n";
+          ' -- "$SDK_DEST" "$SDK_COMMIT" "$STAGE_DIR" "$ZIP_NAME"
+
+          unzip -t "$ZIP_NAME"
+          sha256sum "$ZIP_NAME" > "$SHA_NAME"
+          cat "$SHA_NAME"
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ZIP_NAME="paymos-wisecp-${RELEASE_TAG}.zip"
+          SHA_NAME="${ZIP_NAME}.sha256"
+
+          found=0
+          for attempt in $(seq 1 12); do
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              found=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [[ "$found" -eq 0 ]]; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --generate-notes
+          fi
+
+          gh release upload "$RELEASE_TAG" "$ZIP_NAME" "$SHA_NAME" --clobber
